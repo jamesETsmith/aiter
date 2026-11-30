@@ -1039,9 +1039,16 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 use_xcd = (total_m_blocks <= fx.Int32(xcd_max_mblocks)) & not_skewed
                 n_iters = use_xcd.select(xcd_iters, n_iters)
                 active = use_xcd | active
+            # The n-block WGs of one m-slot walk its contiguous range cyclically from evenly spread starts. Rows of
+            # an expert are grouped by source rank, so in lockstep all of them would scatter to the same peer link
+            # at once; staggered, the slot's stores spread over the links.
+            c_iters_safe = (contiguous_iters > fx.Int32(0)).select(contiguous_iters, fx.Int32(1))
+            rot = (n_block * c_iters_safe) // num_n_blocks
             for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
                 strided_m = m_slot + fx.Int32(_it) * active_cu
-                contiguous_m = m_tile0 + fx.Int32(_it)
+                c_idx = fx.Int32(_it) + rot
+                c_idx = (c_idx >= c_iters_safe).select(c_idx - c_iters_safe, c_idx)
+                contiguous_m = m_tile0 + c_idx
                 m_block = skewed.select(strided_m, contiguous_m)
                 n_block_u = n_block
                 if const_expr(xcd_sched):
@@ -1076,11 +1083,16 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 diff = total_m_blocks - m_tile0
                 rem = (diff > fx.Int32(0)).select(diff, fx.Int32(0))
                 n_iters = (rem < tiles_per_slot).select(rem, tiles_per_slot)
+                # Staggered cyclic walk per n-block (see the skew_cu branch).
+                c_iters_safe = (n_iters > fx.Int32(0)).select(n_iters, fx.Int32(1))
+                rot = (n_block * c_iters_safe) // num_n_blocks
             for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
                 if const_expr(persist_strided):
                     m_block = m_slot + fx.Int32(_it) * fx.Int32(cu_num)
                 else:
-                    m_block = m_tile0 + fx.Int32(_it)
+                    c_idx = fx.Int32(_it) + rot
+                    c_idx = (c_idx >= c_iters_safe).select(c_idx - c_iters_safe, c_idx)
+                    m_block = m_tile0 + c_idx
                 unit_bx = m_block * num_n_blocks + n_block
                 fx.barrier()  # separate prev-iter epilog LDS reads from this iter's A-load into the LDS union
                 if fx.Int32(m_block) < total_m_blocks:
