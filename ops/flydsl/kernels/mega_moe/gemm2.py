@@ -271,6 +271,9 @@ def gemm2_compute_v2(
     deferred_issue=None,
     deferred_rows_per_pair=0,
     deferred_vm_per_row=0,
+    deferred_read=None,
+    deferred_store=None,
+    deferred_dummy=None,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile.
 
@@ -796,7 +799,7 @@ def gemm2_compute_v2(
                 n += 1
             return n
 
-        def k_step(kt_rt, cur, pf, wait_vm, a_dma, hook=None, hook_post=None):
+        def k_step(kt_rt, cur, pf, wait_vm, a_dma, hook=None, hook_post=None, hook_pre=None):
             if const_expr(pf is not None):
                 issue_set(pf, kt_rt + fx.Int32(1))
             rocdl.sched_barrier(0)
@@ -804,6 +807,12 @@ def gemm2_compute_v2(
                 fx.rocdl.s_waitcnt(vmcnt=wait_vm)
                 gpu.barrier()
             issue_a_ds_read(kt_rt & fx.Int32(aStages - 1))
+            if const_expr(hook_pre is not None):
+                # Odd step: the deferred rows' stash LDS reads go ahead of the A copies; after them, LLVM
+                # cannot prove the reads miss the DMA destination and drains every vmem op (vmcnt(0)).
+                rocdl.sched_barrier(0)
+                hook_pre()
+                rocdl.sched_barrier(0)
             if const_expr(a_dma):
                 # Odd step: copy A(kt+1) and A(kt+2) (both slots were last read before the pair's barrier), so
                 # the odd step's LDS reads never wait on a copy. Uniform: at K odd the last copy re-reads tile
@@ -833,6 +842,13 @@ def gemm2_compute_v2(
         set0 = new_b_set()
         issue_set(set0, fx.Int32(0))
         rocdl.sched_barrier(0)
+        if const_expr(deferred_dummy is not None):
+            # n_odd_vm no-op vmem ops behind set0, so the loop entry has the back edge's shape (set0 is not
+            # among the even wait's n_odd_vm youngest ops): LLVM no longer adds an even-step wait before the
+            # MFMA cluster that drains the previous odd step's deferred stores.
+            for i in range_constexpr(n_odd_vm):
+                deferred_dummy(i)
+            rocdl.sched_barrier(0)
         n_pairs = (K_TILES_RT - fx.Int32(1)) // fx.Int32(2)
         for p_iv, state in range(
             fx.Int32(0),
@@ -858,9 +874,34 @@ def gemm2_compute_v2(
                     return hook
 
                 hooks = [make_hook(pt) for pt in range_constexpr(4)]
+                odd_pre = None
+                if const_expr(deferred_read is not None and pt_rows[2] + pt_rows[3] > 0):
+                    # Odd step: read the stash rows of points 2 and 3 before the A copies (hook_pre); the
+                    # stores keep their points, so they stay the youngest vmem ops of the pair.
+                    odd_vals = {}
+
+                    def odd_pre():
+                        for pt in range_constexpr(2, 4):
+                            for j in range_constexpr(pt_row0[pt], pt_row0[pt] + pt_rows[pt]):
+                                row = p_i32 * fx.Int32(deferred_rows_per_pair) + fx.Int32(j)
+                                odd_vals[j] = (row, deferred_read(row))
+
+                    def make_store_hook(pt):
+                        if const_expr(pt_rows[pt] == 0):
+                            return None
+
+                        def hook():
+                            for j in range_constexpr(pt_row0[pt], pt_row0[pt] + pt_rows[pt]):
+                                row, vals = odd_vals[j]
+                                deferred_store(row, vals)
+
+                        return hook
+
+                    hooks[2] = make_store_hook(2)
+                    hooks[3] = make_store_hook(3)
             k_step(kt_e, set0, set1, nB + n_odd_vm, False, hooks[0], hooks[1])
             set2 = new_b_set()
-            k_step(kt_e + fx.Int32(1), set1, set2, None, True, hooks[2], hooks[3])
+            k_step(kt_e + fx.Int32(1), set1, set2, None, True, hooks[2], hooks[3], odd_pre)
             results = yield load_c_carry() + set_vals(set2)
         set_store(set0, results, store_c_carry(results))
         kt_t = n_pairs * fx.Int32(2)

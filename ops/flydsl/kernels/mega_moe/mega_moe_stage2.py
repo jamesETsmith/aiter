@@ -733,7 +733,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"_sv{scatter_vec}_tb2_rsm1"
         + (f"_xh{xcd_gm}t{xcd_max_mblocks}" if xcd_sched else "")
         + ("_el1" if _epi_lean else "")
-        + (f"_dfs{rows_per_pair}p{''.join(map(str, _DEFERRED_POINTS))}" if deferred else "")
+        + (f"_dfs{rows_per_pair}p{''.join(map(str, _DEFERRED_POINTS))}_dsr1pd2" if deferred else "")
     )
 
     # fmt: off
@@ -839,12 +839,17 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 byte_off if const_expr(elem.width == 8) else byte_off // fx.Int32(elem.width // 8),
                 value, elem, unit_elems=unit_elems, cache_modifier=2)
 
-        def issue_stash_row(row):
-            """Issue the peer stores of stash row ``row`` (runtime i32): the epilogue's exact bytes and offsets."""
+        def stash_read(row):
+            """LDS reads of stash row ``row`` (runtime i32): its payload and scale / row-value dwords."""
             a = stash_addr(row)
             payload = fx.Vector(lds_vec_load(lds_base_i32, a + lane * fx.Int32(8),
                 fx.Vector.make_type(2, fx.Int32), fx.Int32, align=8))
             d = fx.Int32(lds_vec_load(lds_base_i32, a + fx.Int32(512) + lane * fx.Int32(4), T.i32, T.i32))
+            return payload, d
+
+        def stash_store(row, vals):
+            """Issue the peer stores of a stash row read by stash_read: the epilogue's exact bytes and offsets."""
+            payload, d = vals
             oob = fx.Int32(_comb_inp_nbytes)
             rb = fx.Int32(rocdl.readlane(T.i32, d, 61))
             rs = fx.Int32(rocdl.readlane(T.i32, d, 62))
@@ -857,6 +862,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             is_leader = (lane & fx.Int32(3)) == fx.Int32(0)
             scale_off = (is_leader & (rs != oob)).select(rs + lane // fx.Int32(4), oob)
             store_peer_ev(peer_base, scale_off, d.to(fx.Int8), fx.Int8, 1)
+
+        def issue_stash_row(row):
+            stash_store(row, stash_read(row))
+
+        def stash_dummy(i):
+            # One vmem op that stores nothing (out-of-bounds offset; distinct and non-adjacent per i so LLVM
+            # neither drops nor merges the copies).
+            store_peer_ev(peer_sgprs[0], fx.Int32(_comb_inp_nbytes + 256 * i), fx.Int32(0).to(fx.Int8), fx.Int8, 1)
 
         def drain_stash():
             for r in range_constexpr(stash_rows):
@@ -894,7 +907,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 g2_b2stage=g2_b2stage, g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
                 expert_offset=_expert_offset,
                 deferred_issue=issue_stash_row if const_expr(deferred) else None,
-                deferred_rows_per_pair=rows_per_pair, deferred_vm_per_row=2)
+                deferred_rows_per_pair=rows_per_pair, deferred_vm_per_row=2,
+                deferred_read=stash_read if const_expr(deferred) else None,
+                deferred_store=stash_store if const_expr(deferred) else None,
+                deferred_dummy=stash_dummy if const_expr(deferred) else None)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
