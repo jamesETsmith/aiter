@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import ctypes
+import os
 import re
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from pathlib import Path
 def _find_aiter_enum_h() -> Path:
     root = Path(__file__).resolve().parents[2]
     candidates = [
+        *([Path(os.environ["AITER_META_DIR"]) / "csrc" / "include" / "aiter_enum.h"]
+          if os.environ.get("AITER_META_DIR") else []),
         root / "csrc" / "include" / "aiter_enum.h",
         root / "aiter_meta" / "csrc" / "include" / "aiter_enum.h",
     ]
