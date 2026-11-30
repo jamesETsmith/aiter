@@ -13,13 +13,19 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.utility import dtypes
 
 from ..flydsl_dispatch_combine_intranode_op import (
+    _DEFAULT_COMBINE_BLOCK_NUM,
+    _DEFAULT_COMBINE_WARP_NUM,
     FlyDSLDispatchCombineConfig,
     FlyDSLDispatchCombineIntraNodeOp,
     GroupMajorPayloadArena,
+    _check_block_num_resident,
+    _resolve_launch_geometry,
+    _token_bytes_for,
+    _token_view_dim_for,
     _zeroed_sym,
     group_major_capacity,
 )
-from ..tensor_shim import torch_stream
+from ..tensor_shim import _preload_compiled, torch_stream
 from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
@@ -46,6 +52,49 @@ from .weights import (
 )
 
 __all__ = ["MegaMoEV2"]
+
+_ROW_STRIDE_COMBINE_MODULES = {}
+
+
+def _row_stride_combine_module(row_nbytes):
+    """The intranode combine kernel module with its blockwise-FP8 receiver row stride set to ``row_nbytes``.
+
+    Fused Stage2 stores each (token, top-k slot) row at a 128 B-aligned stride (full-line xGMI writes);
+    the stock combine reads the packed ``hidden + hidden // 32`` stride. Only that one constant differs, so
+    the module is rebuilt from its own source with that line replaced (and the kernel renamed), keeping
+    every other line in sync with upstream. Under skip_stage1 the stride is used only for the row base.
+    """
+    mod = _ROW_STRIDE_COMBINE_MODULES.get(row_nbytes)
+    if mod is not None:
+        return mod
+    import inspect
+    import linecache
+    import sys
+    import types
+
+    from .. import flydsl_dispatch_combine_intranode_kernel as base
+
+    src = inspect.getsource(base)
+    for old, new in (
+        ("nbytes = hidden_dim + hidden_dim // 32\n", "nbytes = _ROW_NBYTES\n"),
+        ("def ep_combine_intranode(", f"def ep_combine_intranode_rs{row_nbytes}("),
+        ("return ep_combine_intranode\n", f"return ep_combine_intranode_rs{row_nbytes}\n"),
+    ):
+        if src.count(old) != 1:
+            raise RuntimeError(f"combine kernel source changed: {old!r} found {src.count(old)} times")
+        src = src.replace(old, new)
+    name = f"{base.__name__}_rs{row_nbytes}"
+    fname = f"{base.__file__}<rs{row_nbytes}>"
+    # FlyDSL's AST rewriter reads kernel source through inspect/linecache.
+    linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)
+    mod = types.ModuleType(name)
+    mod.__package__ = base.__package__
+    mod.__file__ = fname
+    mod._ROW_NBYTES = int(row_nbytes)
+    sys.modules[name] = mod
+    exec(compile(src, fname, "exec"), mod.__dict__)
+    _ROW_STRIDE_COMBINE_MODULES[row_nbytes] = mod
+    return mod
 
 
 class MegaMoEV2:
@@ -1291,8 +1340,20 @@ class MegaMoEV2:
         self._g2_residual_start = torch.cuda.Event()
         self._g2_residual_done = torch.cuda.Event()
         self._g2_invariants_by_quant = {}
+        # Non-pair Stage2 launches store rows at the 128 B-aligned stride (read back by
+        # _combine_aligned_rows); the bound covers both strides.
+        self._g2_aligned_row_nbytes = stage2_p2p_row_nbytes(comb_cfg.hidden_dim, "fp8_blockwise_1x32", aligned=True)
+        self._g2_aligned_comb_jit = {}
+        self._g2_aligned_comb_compiled = {}
+        if comb_cfg.zero_copy or comb_cfg.combine_quant_type == "fp8_direct_cast" or (
+            comb_cfg.combine_dtype != torch.bfloat16
+        ):
+            raise ValueError("fused Stage2 aligned-row combine requires bf16 non-zero-copy combine")
         for p2p_quant in ("none", "fp8_blockwise_1x32"):
-            p2p_row_nbytes = stage2_p2p_row_nbytes(comb_cfg.hidden_dim, p2p_quant)
+            p2p_row_nbytes = stage2_p2p_row_nbytes(comb_cfg.hidden_dim, p2p_quant, aligned=True)
+            comb_inp_bytes = self.comb_op.shmem_comb_inp_tok.numel() * self.comb_op.shmem_comb_inp_tok.element_size()
+            if comb_inp_bytes < int(comb_cfg.max_num_inp_token_per_rank) * int(k) * p2p_row_nbytes:
+                raise ValueError(f"combine input {comb_inp_bytes} B too small for {p2p_quant} Stage2 rows")
             self._g2_invariants_by_quant[p2p_quant] = {
                 "model_dim": int(comb_cfg.hidden_dim), "inter_dim": int(self.inter_dim),
                 "experts": int(comb_cfg.num_experts_per_rank), "topk": int(k), "rank": int(comb_cfg.rank),
@@ -1442,6 +1503,9 @@ class MegaMoEV2:
             self._preload_aligned_pair_stage2(config, stream)
         for entry in self._bundle_plan.entries:
             for mask_topk_ids in (False, True):
+                if self._uses_aligned_combine(entry.config):
+                    self._preload_aligned_combine(entry.token_bucket, mask_topk_ids)
+                    continue
                 self.comb_op.preload_combine_no_stage1(
                     self._g2_combine_placeholder,
                     cur_tok=entry.token_bucket,
@@ -1449,6 +1513,76 @@ class MegaMoEV2:
                     stage2_p2p_quant=entry.config.p2p_quant,
                     mask_topk_ids=mask_topk_ids,
                 )
+
+    @staticmethod
+    def _uses_aligned_combine(config: MegaMoEConfig):
+        """Non-pair FP8 Stage2 stores 128 B-aligned rows; the aligned-pair path keeps the packed stride."""
+        return config.p2p_quant == "fp8_blockwise_1x32" and not config.stage2.aligned_pair
+
+    def _aligned_combine_fn(self, cur_tok, mask_topk_ids):
+        cfg = self.comb_op.cfg
+        bn, wpb = _resolve_launch_geometry(
+            "combine", cfg.combine_block_num, cfg.combine_warp_num_per_block, cfg.tuning_table,
+            cur_tok, _DEFAULT_COMBINE_BLOCK_NUM, _DEFAULT_COMBINE_WARP_NUM,
+        )
+        _check_block_num_resident("combine", bn)
+        c_dtype = self._g2_combine_placeholder.dtype
+        key = (c_dtype, bn, wpb, bool(mask_topk_ids))
+        fn = self._g2_aligned_comb_jit.get(key)
+        if fn is None:
+            mod = _row_stride_combine_module(self._g2_aligned_row_nbytes)
+            fn = mod.make_combine_jit(
+                rank=cfg.rank, npes=cfg.world_size, experts_per_token=cfg.num_experts_per_token,
+                hidden_dim=cfg.hidden_dim, max_tok_per_rank=cfg.max_num_inp_token_per_rank,
+                block_num=bn, warp_num_per_block=wpb, data_type=c_dtype, enable_weights=False,
+                enable_std_moe=cfg.enable_std_moe, zero_copy=False, skip_stage1=True,
+                fp8_direct_cast=False, blockwise_fp8_transport=True,
+                max_recv=self.comb_op._effective_max_recv, mask_topk_ids=bool(mask_topk_ids),
+            )
+            self._g2_aligned_comb_jit[key] = fn
+        return key, fn
+
+    def _preload_aligned_combine(self, cur_tok, mask_topk_ids):
+        op = self.comb_op
+        _cur_tok = op._resolve_cur_tok(cur_tok, "preload_combine_no_stage1()")
+        key, fn = self._aligned_combine_fn(_cur_tok, mask_topk_ids)
+        fixed = (
+            op._fx_comb_inp, op._fx_comb_out, op._fx_xdb_mem, op._fx_xdev_flag, op._fx_tok_map,
+            op._fx_comb_bar, op._fx_trecv, op._fx_out_shmem_tok_id_to_src, op._fx_p2p_comb_inp,
+            op._fx_p2p_xdb_mem,
+        )
+        tail = (op._fx_comb_inp_wts, op._fx_comb_out_wts, op._fx_p2p_comb_inp_wts)
+        std = (op._fx_disp_tok_map, op._fx_disp_out_wts)
+        self._g2_aligned_comb_compiled[key] = _preload_compiled(
+            fn, fx.Int64(self._g2_combine_placeholder.data_ptr()), *fixed,
+            fx.Int64(op.shmem_disp_out_wts.data_ptr()), *tail, fx.Int64(0), *std, _cur_tok,
+            torch.cuda.current_stream(),
+        )
+
+    def _combine_aligned_rows(self, combine_ids, run_tokens):
+        """combine_no_stage1 (no weights, blockwise FP8) reading the 128 B-aligned Stage2 row stride."""
+        op = self.comb_op
+        cur_tok = op._resolve_cur_tok(run_tokens, "combine_no_stage1()")
+        mask = combine_ids is not None
+        if mask and (combine_ids.dtype != torch.int32 or not combine_ids.is_contiguous()):
+            raise ValueError("combine_no_stage1 indices must be contiguous int32")
+        key, fn = self._aligned_combine_fn(cur_tok, mask)
+        placeholder = self._g2_combine_placeholder
+        op._run_combine_kernel(
+            self._g2_aligned_comb_compiled, key, fn, placeholder.data_ptr(),
+            op.shmem_disp_out_wts.data_ptr(), 0, cur_tok, torch.cuda.current_stream(),
+            tok_map=fx.Int64(combine_ids.data_ptr()) if mask else None,
+        )
+        cfg = op.cfg
+        mt, k = cfg.max_num_inp_token_per_rank, cfg.num_experts_per_token
+        c_dtype = placeholder.dtype
+        out_token_bytes = _token_bytes_for(c_dtype, cfg.hidden_dim)
+        out_tok = (
+            op.shmem_comb_out_tok.view(torch.int8)[: mt * out_token_bytes]
+            .view(c_dtype)
+            .view(mt, _token_view_dim_for(c_dtype, cfg.hidden_dim))
+        )
+        return out_tok, op.shmem_comb_out_wts.view(mt, k)
 
     def _run_fused_stage2(
         self,
@@ -1477,6 +1611,8 @@ class MegaMoEV2:
         self._g2_active_block_m = stage2.block_m
         if not combine:
             return None
+        if self._uses_aligned_combine(config) and not runtime_pair_skip:
+            return self._combine_aligned_rows(combine_ids, run_tokens)
         return comb_op.combine_no_stage1(
             self._g2_combine_placeholder, None, combine_ids, cur_tok=run_tokens,
             enable_weights=False, stage2_p2p_quant=p2p_quant,

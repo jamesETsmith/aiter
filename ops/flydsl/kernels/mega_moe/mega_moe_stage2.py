@@ -585,11 +585,19 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 _P2P_ROW_NBYTES = {"none": lambda n: n * 2, "fp8_blockwise_1x32": lambda n: n + n // 32}
 
 
-def stage2_p2p_row_nbytes(model_dim, p2p_quant_type):
-    """Receiver row stride for one (token, top-k slot) under the selected transport format."""
+def stage2_p2p_row_nbytes(model_dim, p2p_quant_type, aligned=False):
+    """Receiver row stride for one (token, top-k slot) under the selected transport format.
+
+    ``aligned`` rounds the stride up to 128 bytes (5280 -> 5376 for hidden 5120 FP8) so every remote row
+    starts on a 128 B boundary and its payload lands as full-line xGMI writes instead of partial requests.
+    The bytes past the scales are padding that nothing writes or reads; the receiver must use the same stride.
+    """
     if p2p_quant_type not in _P2P_ROW_NBYTES:
         raise ValueError(f"unsupported p2p_quant_type={p2p_quant_type!r}")
-    return int(_P2P_ROW_NBYTES[p2p_quant_type](int(model_dim)))
+    n = int(_P2P_ROW_NBYTES[p2p_quant_type](int(model_dim)))
+    if aligned:
+        n = -(-n // 128) * 128
+    return n
 
 
 def _stage2_lds_bytes(BM, BN, BK, a_dtype, aStages, g2_bf16_lds=False):
@@ -675,10 +683,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     if lds_bytes > 160 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
-    _row_nbytes = N_OUT + N_OUT // 32 if p2p_quant_type == "fp8_blockwise_1x32" else N_OUT * 2
+    # The aligned-pair residual launch (runtime_pair_skip) shares its receiver with the aligned-pair kernel,
+    # which hard-codes the packed stride; every other launch uses the 128 B-aligned stride.
+    _row_nbytes = stage2_p2p_row_nbytes(N_OUT, p2p_quant_type, aligned=not runtime_pair_skip)
     _comb_inp_nbytes = max_tok * topk * _row_nbytes if comb_inp_nbytes is None else int(comb_inp_nbytes)
     if not 0 < _comb_inp_nbytes < _BUFFER_OFFSET_ABI_BYTES:
         raise ValueError("MegaMoE v2 stage2 P2P buffer exceeds the 32-bit buffer-resource ABI")
+    if _comb_inp_nbytes < max_tok * topk * _row_nbytes:
+        raise ValueError(f"comb_inp_nbytes={_comb_inp_nbytes} cannot hold {max_tok}x{topk} rows of {_row_nbytes} B")
     _expert_offset = rank * experts
     _epi_lean = p2p_quant_type == "fp8_blockwise_1x32" and scatter_vec == 8 and topk <= 8 and not g2_bf16_lds
     if runtime_pair_skip and fixed_slot_dispatch:
@@ -735,6 +747,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("_el1" if _epi_lean else "")
         + (f"_dfs{rows_per_pair}p{''.join(map(str, _DEFERRED_POINTS))}_dsr1pd2" if deferred else "")
     )
+
+    if _row_nbytes != (N_OUT + N_OUT // 32 if p2p_quant_type == "fp8_blockwise_1x32" else N_OUT * 2):
+        kernel_name += f"_rs{_row_nbytes}"
 
     # fmt: off
     @flyc.kernel(name=kernel_name, known_block_size=[256, 1, 1])
@@ -915,7 +930,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
                 comb_inp_nbytes=_comb_inp_nbytes, meta=meta, g2_bf16_lds=g2_bf16_lds,
-                p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec,
+                p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec, row_nbytes=_row_nbytes,
                 # Lean FP8 epilogue: lane-fed route ids / weights (readlane), 4-lane scale max without the
                 # leader broadcast; bit-identical to the leader path (same E8M0 rule, topk <= 8).
                 epi_lean=_epi_lean, elem_view_stores=_epi_lean, peer_sgprs=peer_sgprs,
