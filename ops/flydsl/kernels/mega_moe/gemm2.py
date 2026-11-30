@@ -29,6 +29,22 @@ from ..mxfp4_gemm_common import (
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
 from .gemm_util import wait_lds_barrier
 
+# Pingpong deferred_issue points, as weights of a pair's rows: (even step after its A LDS reads, even step after its
+# MFMA cluster, odd step after its A copies, odd step after its MFMA cluster).
+_DEFERRED_POINTS = (1, 0, 1, 0)
+
+
+def _deferred_point_rows(rows_per_pair):
+    """Rows each _DEFERRED_POINTS point issues (proportional to its weight, remainder to the first points)."""
+    tot = sum(_DEFERRED_POINTS)
+    counts = [rows_per_pair * w // tot for w in _DEFERRED_POINTS]
+    i = 0
+    while sum(counts) < rows_per_pair:
+        if _DEFERRED_POINTS[i % 4]:
+            counts[i % 4] += 1
+        i += 1
+    return counts
+
 
 def scale_view(
     arg_scale, base_dw, K_TILES_TOTAL, k0_stride_dw=64, num_records_bytes=None
@@ -252,6 +268,9 @@ def gemm2_compute_v2(
     a_scale_lds=False,
     fold_rows=0,
     fold=None,
+    deferred_issue=None,
+    deferred_rows_per_pair=0,
+    deferred_vm_per_row=0,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile.
 
@@ -657,6 +676,8 @@ def gemm2_compute_v2(
         and not has_pad
         and not fold_rows
     )
+    # deferred_issue(row): called deferred_rows_per_pair times in every pingpong pair's even step.
+    assert deferred_issue is None or (pingpong and deferred_rows_per_pair > 0)
     assert one_stage or not (a_dma_uniform or a_scale_lds or fold_rows)
     assert not fold_rows or (fold_rows == 16 and a_scale_lds)
     # The A-scale wait below assumes this K-step's B loads were issued before the barrier.
@@ -728,6 +749,12 @@ def gemm2_compute_v2(
         # barrier publish every wave's A copies for this step and the next (both issued by the previous odd
         # step); the odd step has no barrier and no copy in flight ahead of its LDS reads.
         nB = numAccN * kHalves + nPairs + kScaleSubBlocks
+        # Vmem ops the odd step's deferred rows issue last (left in flight by the next even step's wait).
+        n_odd_vm = 0
+        if const_expr(deferred_issue is not None):
+            pt_rows = _deferred_point_rows(deferred_rows_per_pair)
+            pt_row0 = [sum(pt_rows[:i]) for i in range(4)]
+            n_odd_vm = (pt_rows[2] + pt_rows[3]) * deferred_vm_per_row
         last_kt = K_TILES_RT - fx.Int32(1)
 
         def new_b_set():
@@ -769,7 +796,7 @@ def gemm2_compute_v2(
                 n += 1
             return n
 
-        def k_step(kt_rt, cur, pf, wait_vm, a_dma):
+        def k_step(kt_rt, cur, pf, wait_vm, a_dma, hook=None, hook_post=None):
             if const_expr(pf is not None):
                 issue_set(pf, kt_rt + fx.Int32(1))
             rocdl.sched_barrier(0)
@@ -787,12 +814,21 @@ def gemm2_compute_v2(
                         nxt_a & fx.Int32(aStages - 1),
                         fx.Boolean(nxt_a < K_TILES_RT).select(nxt_a, last_kt),
                     )
+            if const_expr(hook is not None):
+                # Deferred work of the previous unit (its scatter stores). Even step: after the vmcnt wait, so
+                # the stores stay in flight through this step and the odd one. Odd step: after the A copies,
+                # the youngest vmem ops before the next even step's prefetch, whose wait leaves them in flight.
+                rocdl.sched_barrier(0)
+                hook()
             sa = [Vec(cur[2][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
             rocdl.sched_barrier(0)
             rocdl.s_setprio(1)
             mfma_cluster(cur[0], cur[1], sa, kt_rt)
             rocdl.s_setprio(0)
             rocdl.sched_barrier(0)
+            if const_expr(hook_post is not None):
+                hook_post()
+                rocdl.sched_barrier(0)
 
         set0 = new_b_set()
         issue_set(set0, fx.Int32(0))
@@ -807,9 +843,24 @@ def gemm2_compute_v2(
             set_store(set0, state, store_c_carry(state))
             kt_e = fx.Int32(p_iv) * fx.Int32(2)
             set1 = new_b_set()
-            k_step(kt_e, set0, set1, nB, False)
+            hooks = [None] * 4
+            if const_expr(deferred_issue is not None):
+                p_i32 = fx.Int32(p_iv)
+
+                def make_hook(pt):
+                    if const_expr(pt_rows[pt] == 0):
+                        return None
+
+                    def hook():
+                        for j in range_constexpr(pt_row0[pt], pt_row0[pt] + pt_rows[pt]):
+                            deferred_issue(p_i32 * fx.Int32(deferred_rows_per_pair) + fx.Int32(j))
+
+                    return hook
+
+                hooks = [make_hook(pt) for pt in range_constexpr(4)]
+            k_step(kt_e, set0, set1, nB + n_odd_vm, False, hooks[0], hooks[1])
             set2 = new_b_set()
-            k_step(kt_e + fx.Int32(1), set1, set2, None, True)
+            k_step(kt_e + fx.Int32(1), set1, set2, None, True, hooks[2], hooks[3])
             results = yield load_c_carry() + set_vals(set2)
         set_store(set0, results, store_c_carry(results))
         kt_t = n_pairs * fx.Int32(2)

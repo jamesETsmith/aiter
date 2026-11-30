@@ -25,6 +25,7 @@ from ..tensor_shim import (
 )
 
 from .gemm2 import (
+    _DEFERRED_POINTS,
     _resolve_g2_knobs,
     _spart_output_tile_index,
     gemm2_compute_v2,
@@ -265,7 +266,7 @@ class Stage2Meta:
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
-    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, peer_sgprs=None):
+    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, peer_sgprs=None, stash_write=None):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -325,6 +326,9 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     assert not epi_lean or (quant_fp8 and scatter_vec == 8 and elem_view_stores)
     assert not route_i8 or epi_lean
     assert scale_stage is None or quant_fp8
+    # stash_write(row_iter, payload, d): deferred stores (epi_lean, all lanes active, no staged scales).
+    assert stash_write is None or (epi_lean and scale_stage is None and BN // scatter_vec == 64)
+    stash_rows = []
 
     def store_peer(peer_base, byte_off, value, elem, unit_elems, cache_modifier):
         # elem_view_stores: units overlap at element stride, so the index counts elements, not units.
@@ -463,6 +467,18 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             else:
                 e8m0, payload, is_scale_leader = _fp8_quant_1x32(vals, lane)
                 scale_leader = active & is_scale_leader
+            if const_expr(stash_write is not None):
+                # Deferred scatter: keep the row (payload, scale and the wave-uniform destination) for
+                # stash_write; the stores are issued later from the stash (p2p_scatter_issue_stash_row).
+                oob = fx.Int32(comb_inp_nbytes)
+                rb = valid.select(row_off, oob)
+                rs = valid.select(row_base + fx.Int32(N_OUT) + n_block_idx * fx.Int32(BN // 32), oob)
+                # Lanes 61..63 are never scale leaders: their slot carries the row's uniform values.
+                d = (lane == fx.Int32(61)).select(
+                    rb, (lane == fx.Int32(62)).select(rs, (lane == fx.Int32(63)).select(dest_pe_safe, e8m0))
+                )
+                stash_rows.append((payload, d))
+                return
             payload_off = (valid & active).select(
                 row_off + col,
                 fx.Int32(comb_inp_nbytes),
@@ -546,6 +562,11 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
         else:
             store_bf16(row_off, pk)
 
+    if const_expr(stash_write is not None):
+        # After the row loop: every slab row this wave reads has been read, so the stash may reuse them.
+        for r in range_constexpr(len(stash_rows)):
+            stash_write(r, stash_rows[r][0], stash_rows[r][1])
+
     if const_expr(tok_off is not None):
 
         @flyc.jit
@@ -589,6 +610,8 @@ _G2_XCD_GM = 32
 # selected at runtime only when the padded m-block count is at most this many
 # per local expert (t4224 ~6/expert stays grouped; t16896 ~18 and t32768 ~33 do not).
 _G2_XCD_MAX_MBLOCKS_PER_EXPERT = 12
+# One deferred-scatter stash row: 64 lanes x 8 payload bytes, then 64 lanes x one dword (scale / row values).
+_STASH_ROW_BYTES = 768
 
 
 # fmt: off
@@ -600,9 +623,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     g2_ascale_pf=None, g2_spart=None, g2_deep_a_pipeline: bool = False, persist_strided: bool = False,
     g2_bf16_lds: bool = False, p2p_quant_type: str = "none",
     fixed_slot_dispatch: bool = False, skew_cu: int = 0,
-    runtime_pair_skip: bool = False, scatter_vec: int = 8):
+    runtime_pair_skip: bool = False, scatter_vec: int = 8, deferred_scatter: bool = False):
 # fmt: on
-    """Compile fused GEMM2 and weighted cross-rank P2P scatter."""
+    """Compile fused GEMM2 and weighted cross-rank P2P scatter.
+
+    ``deferred_scatter`` (requires the runtime contraction dim to equal ``inter_dim``): issue each unit's peer
+    stores during the next unit's K-loop where the configuration allows it.
+    """
     arch = str(get_rocm_arch() or "")
     if not arch.startswith("gfx95"):
         raise RuntimeError(f"MegaMoE v2 stage2 requires CDNA4 (gfx95x), got {arch or 'unknown'}")
@@ -667,6 +694,28 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     xcd_gm = max(1, _G2_XCD_GM * xcd_workers // 32)
     xcd_max_mblocks = _G2_XCD_MAX_MBLOCKS_PER_EXPERT * experts
 
+    # Deferred scatter: a unit's quantized rows go to a per-wave LDS stash and their peer stores are issued
+    # during the next unit's K-loop (deferred_rows_per_pair rows in every pingpong even step), so they overlap
+    # GEMM2 compute instead of draining at the next unit's head; the last unit's rows drain after the loop.
+    # The stash lives in the CShuffle slab rows past the A stages (idle during the K-loop): wave w owns slab
+    # rows a_end_row + w + NW * c, each holding _STASH_ROWS_PER_CHUNK stash rows of 768 bytes
+    # (512 payload bytes, then a dword per lane: the e8m0 scale, lanes 61..63 the row's uniform values).
+    NW = 4
+    stash_rows = BM // NW
+    a_end_row = -(-(aStages * BM * KH_TILE_A) // (BN * 4))
+    a_end_row = -(-a_end_row // NW) * NW
+    rows_per_chunk = (BN * 4) // _STASH_ROW_BYTES
+    k_tiles_ct = inter_dim // BK
+    n_pairs_ct = (k_tiles_ct - 1) // 2
+    deferred = bool(
+        deferred_scatter and _epi_lean and npes <= 8 and BN // scatter_vec == 64
+        and g2_b2stage and g2_deep_a_pipeline and g2_bhoist and g2_ascale_pf and not has_pad
+        and not g2_bf16_lds and inter_dim % BK == 0 and n_pairs_ct >= 1 and stash_rows % n_pairs_ct == 0
+        and rows_per_chunk == 2 and a_end_row + NW * (stash_rows // rows_per_chunk) <= BM
+    )
+    rows_per_pair = stash_rows // n_pairs_ct if deferred else 0
+    stash_off0 = a_end_row * BN * 4
+
     @fx.struct
     class SharedStorage:
         buf: fx.Array[Int8, lds_bytes, 16]
@@ -684,6 +733,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"_sv{scatter_vec}_tb2_rsm1"
         + (f"_xh{xcd_gm}t{xcd_max_mblocks}" if xcd_sched else "")
         + ("_el1" if _epi_lean else "")
+        + (f"_dfs{rows_per_pair}p{''.join(map(str, _DEFERRED_POINTS))}" if deferred else "")
     )
 
     # fmt: off
@@ -770,6 +820,54 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             peer_tab = global_typed_ptr(arg_p2p_comb_inp, T.i64, align=8)
             peer_sgprs = [fx.Int64(rocdl.readfirstlane(T.i64, peer_tab[pe_k])) for pe_k in range(npes)]
 
+        def stash_addr(row):
+            chunk = row.shrui(fx.Int32(1))
+            half = row & fx.Int32(1)
+            return (fx.Int32(stash_off0) + (wave + chunk * fx.Int32(NW)) * fx.Int32(BN * 4)
+                + half * fx.Int32(_STASH_ROW_BYTES))
+
+        def stash_write(r, payload, d):
+            a = lds_base_i32 + stash_addr(fx.Int32(r))
+            fx.ptr_store(payload.bitcast(fx.Int64)[0], lds_typed_ptr(a + lane * fx.Int32(8), T.i64, align=8))
+            fx.ptr_store(d, lds_typed_ptr(a + fx.Int32(512) + lane * fx.Int32(4), T.i32, align=4))
+
+        def store_peer_ev(peer_base, byte_off, value, elem, unit_elems):
+            # The epilogue's element-view peer store (elem_view_stores): index in elements of elem.
+            buf_copy_store(
+                ptr_buf_tensor(peer_base, elem, unit_elems=unit_elems, num_records_bytes=_comb_inp_nbytes,
+                    unit_stride=1),
+                byte_off if const_expr(elem.width == 8) else byte_off // fx.Int32(elem.width // 8),
+                value, elem, unit_elems=unit_elems, cache_modifier=2)
+
+        def issue_stash_row(row):
+            """Issue the peer stores of stash row ``row`` (runtime i32): the epilogue's exact bytes and offsets."""
+            a = stash_addr(row)
+            payload = fx.Vector(lds_vec_load(lds_base_i32, a + lane * fx.Int32(8),
+                fx.Vector.make_type(2, fx.Int32), fx.Int32, align=8))
+            d = fx.Int32(lds_vec_load(lds_base_i32, a + fx.Int32(512) + lane * fx.Int32(4), T.i32, T.i32))
+            oob = fx.Int32(_comb_inp_nbytes)
+            rb = fx.Int32(rocdl.readlane(T.i32, d, 61))
+            rs = fx.Int32(rocdl.readlane(T.i32, d, 62))
+            pe = fx.Int32(rocdl.readlane(T.i32, d, 63))
+            peer_base = peer_sgprs[0]
+            for pe_k in range_constexpr(1, len(peer_sgprs)):
+                peer_base = (pe == fx.Int32(pe_k)).select(peer_sgprs[pe_k], peer_base)
+            payload_off = (rb == oob).select(oob, rb + lane * fx.Int32(8))
+            store_peer_ev(peer_base, payload_off, payload, fx.Int32, 2)
+            is_leader = (lane & fx.Int32(3)) == fx.Int32(0)
+            scale_off = (is_leader & (rs != oob)).select(rs + lane // fx.Int32(4), oob)
+            store_peer_ev(peer_base, scale_off, d.to(fx.Int8), fx.Int8, 1)
+
+        def drain_stash():
+            for r in range_constexpr(stash_rows):
+                issue_stash_row(fx.Int32(r))
+
+        if const_expr(deferred):
+            # Out-of-bounds sentinels: the first unit's deferred stores (and a unit-less WG's drain) store nothing.
+            for r in range_constexpr(stash_rows):
+                stash_write(r, fx.Vector.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32),
+                    fx.Int32(_comb_inp_nbytes))
+
         def issue_all_a_loads(m_row0):
             for slot in range_constexpr(kStages):
                 issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, slot, m_row0, wave, lane,
@@ -794,7 +892,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX,
                 aStages=aStages, a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist,
                 g2_b2stage=g2_b2stage, g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
-                expert_offset=_expert_offset)
+                expert_offset=_expert_offset,
+                deferred_issue=issue_stash_row if const_expr(deferred) else None,
+                deferred_rows_per_pair=rows_per_pair, deferred_vm_per_row=2)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
@@ -802,7 +902,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec,
                 # Lean FP8 epilogue: lane-fed route ids / weights (readlane), 4-lane scale max without the
                 # leader broadcast; bit-identical to the leader path (same E8M0 rule, topk <= 8).
-                epi_lean=_epi_lean, elem_view_stores=_epi_lean, peer_sgprs=peer_sgprs)
+                epi_lean=_epi_lean, elem_view_stores=_epi_lean, peer_sgprs=peer_sgprs,
+                stash_write=stash_write if const_expr(deferred) else None)
             # fmt: on
 
         def run_unskipped_unit(unit_bx, m_block_idx):
@@ -942,6 +1043,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.barrier()  # separate prev-iter epilog LDS reads from this iter's A-load into the LDS union
                 if fx.Int32(m_block) < total_m_blocks:
                     run_unskipped_unit(unit_bx, m_block)
+        if const_expr(deferred):
+            # The last unit's rows (sentinels if this WG ran none) have no next K-loop to ride in.
+            drain_stash()
 
     # fmt: off
     @flyc.jit
@@ -1003,6 +1107,8 @@ def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cu
         runtime_pair_skip=runtime_pair_skip,
         scatter_vec=scatter_vec,
         a_dtype=a_dtype,
+        # The deferred scatter's rows-per-K-step split is fixed at compile time from inter_dim.
+        deferred_scatter=int(i32_inter) == int(inter_dim),
     )
     max_m_blocks = (row_capacity + BM - 1) // BM
     grid_blocks = launch_cu_num if persist else max_m_blocks
@@ -1038,6 +1144,8 @@ def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, ar
         runtime_pair_skip=runtime_pair_skip,
         scatter_vec=scatter_vec,
         a_dtype=a_dtype,
+        # The deferred scatter's rows-per-K-step split is fixed at compile time from inter_dim.
+        deferred_scatter=int(i32_inter) == int(inter_dim),
     )
     max_m_blocks = (row_capacity + BM - 1) // BM
     grid_blocks = launch_cu_num if persist else max_m_blocks
