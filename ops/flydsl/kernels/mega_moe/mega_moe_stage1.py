@@ -268,6 +268,14 @@ def compile_mega_moe_stage1(
         f"lb{str(float(situ_linear_beta)).replace('.', 'p')}"
     )
     WORK_BATCH = 1
+    # Large uniform EP4 V4.1-Flash prefill: consume GEMM1 m-tiles in the order
+    # their dispatch payload completes (the ready-tile queue) instead of the
+    # static 4-shard m order.  Measured -1.2% (16K) / -1.6% (32K) forward; the
+    # ~3-tile-per-expert 4K bucket keeps the shard order (+0.3% with the queue).
+    READY_ORDER_MIN_M_TILES = (
+        512 if compact_dispatch and int(experts_per_rank) in (96, 97)
+        and model_dim == 5120 and inter_dim == 2304 else 0
+    )
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -289,6 +297,7 @@ def compile_mega_moe_stage1(
         f"{'_fc' if compact_dispatch else ''}"
         f"{'_kp2' if PAIR_K else ''}"
         f"{'_ac32' if NARROW_FINAL_A else ''}"
+        f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -572,6 +581,10 @@ def compile_mega_moe_stage1(
                 fx.Int32(0)
             ]
             use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
+            if const_expr(READY_ORDER_MIN_M_TILES > 0):
+                use_ready_order = use_ready_order | (
+                    num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
+                )
 
         def _wait_tile_payload(flat):
             tile_index = flat // fx.Int32(N_TILES)
