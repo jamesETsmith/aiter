@@ -161,7 +161,8 @@ def issue_a_load_lds_dt(
             fx.Int32(slot * ((BM if slot_rows is None else slot_rows) * KH_TILE_A))
             + lds_row * KH_TILE_A
         )
-        v_e = (voffset + kt * KH_TILE_A) // 4  # per-lane i32-elem index
+        # voffset is non-negative and 4-aligned: an unsigned shift (hoisted) instead of a signed floor-divide.
+        v_e = fx.Int32(voffset).shrui(fx.Int32(2)) + kt * (KH_TILE_A // 4)  # per-lane i32-elem index
         fx.copy(
             atom, src[v_e, None], lds_dma_dst(base_i32, off, elem_ty=T.i32, align=16)
         )
@@ -489,9 +490,31 @@ def gemm2_compute_v2(
     frag_tmpl = fx.make_rmem_tensor(4, Int32)
     # B-scale word template shares the A-scale layout (sc_frag_tmpl).
 
+    if const_expr(not has_pad):
+        # Unmasked B loads: the per-lane part of the dword offset is lane*4 (lane_div_16*64 + lane_mod_16*4),
+        # everything else is wave-uniform and rides in soffset (no per-load VALU address math).
+        bq_rsrc = fx.rocdl.get_buffer_rsrc(fx.get_iter(bq_buffer))
+        bq_lane_dw = lane * fx.Int32(4)
+
     def issue_b_load_into(bqf, bsf, kt_rt):
         # Issue B-weight + B-scale vmem loads for K-tile kt_rt into the given (per-stage) fragments.
-        for j in range_constexpr(numAccN):
+        if const_expr(not has_pad):
+            from aiter.ops.flydsl.kernels import buffer_ops
+
+            kt_dw = kt_rt * fx.Int32(kHalves * 256)
+            for j in range_constexpr(numAccN):
+                for half in range_constexpr(kHalves):
+                    soff_bytes = (bq_base_dw[j] + kt_dw + fx.Int32(half * 256)) * fx.Int32(4)
+                    loaded_bq = buffer_ops.buffer_load(
+                        bq_rsrc,
+                        bq_lane_dw,
+                        vec_width=4,
+                        dtype=fx.Int32,
+                        cache_modifier=2 if use_nt else 0,
+                        soffset_bytes=soff_bytes,
+                    )
+                    bqf[j][half].store(Vec(loaded_bq))
+        for j in range_constexpr(numAccN if const_expr(has_pad) else 0):
             for half in range_constexpr(kHalves):
                 bq_off_dw = (
                     bq_base_dw[j]
@@ -624,6 +647,16 @@ def gemm2_compute_v2(
         return n
 
     one_stage = BM == 64 and BN // NW == 64 and not g2_b2stage
+    pingpong = (
+        g2_b2stage
+        and g2_deep_a_pipeline
+        and g2_bhoist
+        and g2_ascale_pf
+        and kFenceEvery == 2
+        and aStages == 4
+        and not has_pad
+        and not fold_rows
+    )
     assert one_stage or not (a_dma_uniform or a_scale_lds or fold_rows)
     assert not fold_rows or (fold_rows == 16 and a_scale_lds)
     # The A-scale wait below assumes this K-step's B loads were issued before the barrier.
@@ -688,6 +721,105 @@ def gemm2_compute_v2(
         if const_expr(a_dma_uniform):
             # The epilogue reuses the LDS the two trailing copies write.
             wait_lds_barrier(0)
+    elif const_expr(pingpong):
+        # 2-stage B, unrolled by two K-steps: B alternates between two register sets (the set a step
+        # prefetches into is dead by then), so the back-edge carries no copies and no vmcnt(0) drain.
+        # Waits are explicit: the even step's vmcnt(nB) (only its own B prefetch left in flight) plus the
+        # barrier publish every wave's A copies for this step and the next (both issued by the previous odd
+        # step); the odd step has no barrier and no copy in flight ahead of its LDS reads.
+        nB = numAccN * kHalves + nPairs + kScaleSubBlocks
+        last_kt = K_TILES_RT - fx.Int32(1)
+
+        def new_b_set():
+            bqf = [
+                [fx.make_fragment_like(frag_tmpl) for _ in range_constexpr(kHalves)]
+                for _ in range_constexpr(numAccN)
+            ]
+            bsf = [fx.make_fragment_like(sc_frag_tmpl) for _ in range_constexpr(nPairs)]
+            saf = [fx.make_fragment_like(sc_frag_tmpl) for _ in range_constexpr(kScaleSubBlocks)]
+            return bqf, bsf, saf
+
+        def issue_set(bset, kt_rt):
+            issue_b_load_into(bset[0], bset[1], kt_rt)
+            sa = load_a_scale_tile(kt_rt)
+            for sub in range_constexpr(kScaleSubBlocks):
+                bset[2][sub].store(fx.full(1, sa[sub], Int32))
+
+        def set_vals(bset):
+            out = []
+            for j in range_constexpr(numAccN):
+                for half in range_constexpr(kHalves):
+                    out.append(bset[0][j][half].load())
+            for mw in range_constexpr(nPairs):
+                out.append(bset[1][mw].load())
+            for sub in range_constexpr(kScaleSubBlocks):
+                out.append(bset[2][sub].load())
+            return out
+
+        def set_store(bset, state, n):
+            for j in range_constexpr(numAccN):
+                for half in range_constexpr(kHalves):
+                    bset[0][j][half].store(state[n])
+                    n += 1
+            for mw in range_constexpr(nPairs):
+                bset[1][mw].store(state[n])
+                n += 1
+            for sub in range_constexpr(kScaleSubBlocks):
+                bset[2][sub].store(state[n])
+                n += 1
+            return n
+
+        def k_step(kt_rt, cur, pf, wait_vm, a_dma):
+            if const_expr(pf is not None):
+                issue_set(pf, kt_rt + fx.Int32(1))
+            rocdl.sched_barrier(0)
+            if const_expr(wait_vm is not None):
+                fx.rocdl.s_waitcnt(vmcnt=wait_vm)
+                gpu.barrier()
+            issue_a_ds_read(kt_rt & fx.Int32(aStages - 1))
+            if const_expr(a_dma):
+                # Odd step: copy A(kt+1) and A(kt+2) (both slots were last read before the pair's barrier), so
+                # the odd step's LDS reads never wait on a copy. Uniform: at K odd the last copy re-reads tile
+                # K-1 into a dead slot.
+                for d in range_constexpr(1, 1 + kStages):
+                    nxt_a = kt_rt + fx.Int32(d)
+                    issue_a_load_lds(
+                        nxt_a & fx.Int32(aStages - 1),
+                        fx.Boolean(nxt_a < K_TILES_RT).select(nxt_a, last_kt),
+                    )
+            sa = [Vec(cur[2][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
+            rocdl.sched_barrier(0)
+            rocdl.s_setprio(1)
+            mfma_cluster(cur[0], cur[1], sa, kt_rt)
+            rocdl.s_setprio(0)
+            rocdl.sched_barrier(0)
+
+        set0 = new_b_set()
+        issue_set(set0, fx.Int32(0))
+        rocdl.sched_barrier(0)
+        n_pairs = (K_TILES_RT - fx.Int32(1)) // fx.Int32(2)
+        for p_iv, state in range(
+            fx.Int32(0),
+            n_pairs,
+            fx.Int32(1),
+            init=load_c_carry() + set_vals(set0),
+        ):
+            set_store(set0, state, store_c_carry(state))
+            kt_e = fx.Int32(p_iv) * fx.Int32(2)
+            set1 = new_b_set()
+            k_step(kt_e, set0, set1, nB, False)
+            set2 = new_b_set()
+            k_step(kt_e + fx.Int32(1), set1, set2, None, True)
+            results = yield load_c_carry() + set_vals(set2)
+        set_store(set0, results, store_c_carry(results))
+        kt_t = n_pairs * fx.Int32(2)
+        if (K_TILES_RT & fx.Int32(1)) == fx.Int32(1):
+            # Odd K: one last step; vmcnt(0) also retires the dummy A copy before the epilogue reuses LDS.
+            k_step(kt_t, set0, None, 0, False)
+        else:
+            set1 = new_b_set()
+            k_step(kt_t, set0, set1, nB, False)
+            k_step(kt_t + fx.Int32(1), set1, None, None, False)
     else:
         # 2-stage B pipeline: consume carried "current" B, prefetch next tile into the same fragments via scf.for state.
         cur_bqf = [
