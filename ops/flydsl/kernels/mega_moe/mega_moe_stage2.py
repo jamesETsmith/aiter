@@ -564,6 +564,17 @@ def _stage2_lds_bytes(BM, BN, BK, a_dtype, aStages, g2_bf16_lds=False):
     return max(c_lds_bytes, aStages * slot_bytes)
 
 
+# XCD-aware persistent Stage2 schedule (gfx950: 8 XCDs, WGs dispatched
+# round-robin bx % 8): chunk=bx%8, local=bx//8. GM = m-blocks per group per
+# 32 workers on a chunk.
+_G2_NUM_XCD = 8
+_G2_XCD_SCHED = 1
+_G2_XCD_GM = 32
+# The grouped walk wins at small M (t4224: -4%) but loses at large M, so it is
+# selected at runtime only when the padded m-block count is at most this.
+_G2_XCD_MAX_MBLOCKS = 2048
+
+
 # fmt: off
 def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, topk: int, rank: int, npes: int,
     max_tok: int, recv_cap: int | None = None, comb_inp_nbytes: int | None = None, BM: int = 32, BN: int = 256,
@@ -630,6 +641,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         raise ValueError("runtime pair skipping requires compact dispatch")
     _total_experts = npes * experts
     _total_segments = _total_experts + npes
+    # XCD-aware persistent schedule: one WG per CU, each XCD owns a contiguous
+    # m-block range and walks it in (GM m-blocks x n-blocks) groups so the WGs
+    # resident on one XCD share B panels (and A tiles) in that XCD's L2.
+    xcd_sched = bool(_G2_XCD_SCHED and persist and skew_cu > 0
+                     and cu_num % _G2_NUM_XCD == 0 and cu_num >= 4 * _G2_NUM_XCD)
+    xcd_chunks, xcd_workers = _G2_NUM_XCD, cu_num // _G2_NUM_XCD
+    xcd_gm = max(1, _G2_XCD_GM * xcd_workers // 32)
 
     @fx.struct
     class SharedStorage:
@@ -646,6 +664,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"_bf16lds{int(g2_bf16_lds)}_{p2p_quant_type}"
         f"_rps{int(runtime_pair_skip)}_rtv3{int(runtime_pair_skip)}"
         f"_sv{scatter_vec}_tb2_rsm1"
+        + (f"_xh{xcd_gm}t{_G2_XCD_MAX_MBLOCKS}" if xcd_sched else "")
     )
 
     # fmt: off
@@ -824,12 +843,51 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             )
             n_iters = skewed.select(strided_iters, contiguous_iters)
             active = m_slot < active_cu
+            if const_expr(xcd_sched):
+                # Small-M XCD-grouped walk: only WGs bx < cu_num participate.
+                # WG bx is assumed to land on XCD bx % NUM_XCD (placement only
+                # affects speed); each XCD owns a contiguous m-block range and
+                # walks it in groups of xcd_gm m-blocks x all n-blocks, m-inner,
+                # so the WGs resident on one XCD share a B panel in its L2.
+                bx_s = fx.Int32(bx_i32)
+                chunk = bx_s % fx.Int32(xcd_chunks)
+                local = bx_s // fx.Int32(xcd_chunks)
+                m_per_chunk = (
+                    total_m_blocks + fx.Int32(xcd_chunks - 1)
+                ) // fx.Int32(xcd_chunks)
+                m_lo_raw = chunk * m_per_chunk
+                m_lo = (m_lo_raw < total_m_blocks).select(m_lo_raw, total_m_blocks)
+                m_hi_raw = m_lo + m_per_chunk
+                m_hi = (m_hi_raw < total_m_blocks).select(m_hi_raw, total_m_blocks)
+                chunk_units = (m_hi - m_lo) * num_n_blocks
+                group_units = fx.Int32(xcd_gm) * num_n_blocks
+                u_rem = chunk_units - local
+                u_rem = (u_rem > fx.Int32(0)).select(u_rem, fx.Int32(0))
+                u_rem = (bx_s < fx.Int32(cu_num)).select(u_rem, fx.Int32(0))
+                xcd_iters = (u_rem + fx.Int32(xcd_workers - 1)) // fx.Int32(xcd_workers)
+                not_skewed = max_expert_tiles * fx.Int32(4) <= total_stage1_tiles
+                use_xcd = (total_m_blocks <= fx.Int32(_G2_XCD_MAX_MBLOCKS)) & not_skewed
+                n_iters = use_xcd.select(xcd_iters, n_iters)
+                active = use_xcd | active
             for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
                 strided_m = m_slot + fx.Int32(_it) * active_cu
                 contiguous_m = m_tile0 + fx.Int32(_it)
                 m_block = skewed.select(strided_m, contiguous_m)
+                n_block_u = n_block
+                if const_expr(xcd_sched):
+                    u = local + fx.Int32(_it) * fx.Int32(xcd_workers)
+                    grp = u // group_units
+                    r = u - grp * group_units
+                    m0 = m_lo + grp * fx.Int32(xcd_gm)
+                    g_left = m_hi - m0
+                    ge = (g_left < fx.Int32(xcd_gm)).select(g_left, fx.Int32(xcd_gm))
+                    ge = (ge > fx.Int32(0)).select(ge, fx.Int32(1))
+                    x_n = r // ge
+                    x_m = m0 + (r - x_n * ge)
+                    m_block = use_xcd.select(x_m, m_block)
+                    n_block_u = use_xcd.select(x_n, n_block)
                 if active:
-                    unit_bx = m_block * num_n_blocks + n_block
+                    unit_bx = m_block * num_n_blocks + n_block_u
                     fx.barrier()
                     if m_block < total_m_blocks:
                         run_unskipped_unit(unit_bx, m_block)
