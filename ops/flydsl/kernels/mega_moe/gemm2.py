@@ -274,6 +274,7 @@ def gemm2_compute_v2(
     deferred_read=None,
     deferred_store=None,
     deferred_dummy=None,
+    static_k_tiles=None,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile.
 
@@ -905,7 +906,16 @@ def gemm2_compute_v2(
             results = yield load_c_carry() + set_vals(set2)
         set_store(set0, results, store_c_carry(results))
         kt_t = n_pairs * fx.Int32(2)
-        if (K_TILES_RT & fx.Int32(1)) == fx.Int32(1):
+        if const_expr(static_k_tiles is not None and static_k_tiles % 2 == 1):
+            # Odd K (compile-time parity): one last step. The last odd step's B set, real and dummy A copies
+            # are all older than its n_odd_vm deferred stores (the youngest vmem ops), so vmcnt(n_odd_vm)
+            # retires every LDS DMA before the epilogue reuses LDS and leaves the remote stores in flight.
+            k_step(kt_t, set0, None, n_odd_vm, False)
+        elif const_expr(static_k_tiles is not None):
+            set1 = new_b_set()
+            k_step(kt_t, set0, set1, nB, False)
+            k_step(kt_t + fx.Int32(1), set1, None, None, False)
+        elif (K_TILES_RT & fx.Int32(1)) == fx.Int32(1):
             # Odd K: one last step; vmcnt(0) also retires the dummy A copy before the epilogue reuses LDS.
             k_step(kt_t, set0, None, 0, False)
         else:

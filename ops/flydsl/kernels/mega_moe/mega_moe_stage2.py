@@ -901,19 +901,21 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, slot, m_row0, wave, lane,
                     is_f8, KH_TILE_A, k_bytes, BM=BM)
 
-        def run_unit(unit_bx, m_block_idx):
-            # Map each Stage2 BM sub-tile to its Stage1 SBM metadata row.
+        def run_unit(unit_bx, m_block_idx, trb_v, eid_raw):
+            # Map each Stage2 BM sub-tile to its Stage1 SBM metadata row. trb_v / eid_raw were loaded at the
+            # unit head together, ahead of this unit's A prologue DMA (so their wait leaves the DMA in flight).
             m_row = m_block_idx * fx.Int32(BM)
             sort_block_idx = m_row // fx.Int32(SBM)
             row_in_sort_block = m_row - sort_block_idx * fx.Int32(SBM)
-            srcmap_row_base = (
-                trb_buf[sort_block_idx]
-                + row_in_sort_block
-            )
-            if tx_i32 < fx.Int32(BM):
-                sorted_pos = srcmap_row_base + tx_i32
-                fx.ptr_store(stids_buf[sorted_pos], meta.packed + tx_i32)
-                fx.ptr_store(sweights_buf[sorted_pos], meta.weight + tx_i32)
+            srcmap_row_base = trb_v + row_in_sort_block
+            # Route ids / weights go to VGPRs only; the K-loop's waits retire them and they reach meta LDS after
+            # the GEMM (the epilogue's leading barrier publishes them). Lanes >= BM re-read row 0 (unused).
+            sorted_pos = (tx_i32 < fx.Int32(BM)).select(srcmap_row_base + tx_i32, srcmap_row_base)
+            stid_v = stids_buf[sorted_pos]
+            sweight_v = sweights_buf[sorted_pos]
+            rocdl.sched_barrier(0)
+            e_unit = rocdl.readfirstlane(T.i32, eid_raw)
+            n_block_unit = unit_bx - m_block_idx * num_n_blocks
             # fmt: off
             accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
@@ -925,7 +927,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 deferred_rows_per_pair=rows_per_pair, deferred_vm_per_row=2,
                 deferred_read=stash_read if const_expr(deferred) else None,
                 deferred_store=stash_store if const_expr(deferred) else None,
-                deferred_dummy=stash_dummy if const_expr(deferred) else None)
+                deferred_dummy=stash_dummy if const_expr(deferred) else None,
+                explicit_m_row=m_row, explicit_n_block=n_block_unit, explicit_expert=e_unit,
+                static_k_tiles=k_tiles_ct if const_expr(deferred) else None)
+            if tx_i32 < fx.Int32(BM):
+                fx.ptr_store(stid_v, meta.packed + tx_i32)
+                fx.ptr_store(sweight_v, meta.weight + tx_i32)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
@@ -939,9 +946,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
 
         def run_unskipped_unit(unit_bx, m_block_idx):
             skip = fx.Int32(0)
+            m_row = m_block_idx * fx.Int32(BM)
+            # Both metadata words of this unit, back to back (one round trip).
+            trb_v = trb_buf[m_row // fx.Int32(SBM)]
+            eid_raw = eids_buf[m_row // fx.Int32(SBM)]
+            rocdl.sched_barrier(0)
             if const_expr(runtime_pair_skip):
-                m_row = m_block_idx * fx.Int32(BM)
-                expert = eids_buf[m_row // fx.Int32(SBM)]
+                expert = eid_raw
                 in_a = (
                     pair_enabled
                     & (expert == fx.Int32(_expert_offset) + skip_a)
@@ -956,9 +967,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 )
                 skip = (in_a | in_b).select(fx.Int32(1), fx.Int32(0))
             if skip == fx.Int32(0):
-                issue_all_a_loads(m_block_idx * fx.Int32(BM))
+                issue_all_a_loads(m_row)
                 rocdl.sched_barrier(0)
-                run_unit(unit_bx, m_block_idx)
+                run_unit(unit_bx, m_block_idx, trb_v, eid_raw)
 
         cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
         total_m_blocks = (cumsum0 + fx.Int32(BM - 1)) // fx.Int32(BM)
