@@ -265,7 +265,7 @@ class Stage2Meta:
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
-    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False):
+    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, peer_sgprs=None):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -409,6 +409,11 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             lo = fx.Uint32(rocdl.readlane(T.i32, peer_lo_l, row_iter))
             hi = fx.Uint32(rocdl.readlane(T.i32, peer_hi_l, row_iter))
             peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+        elif const_expr(peer_sgprs is not None):
+            # Wave-uniform dest_pe_safe (readlane-fed): pick the peer base with a scalar select chain.
+            peer_base = peer_sgprs[0]
+            for pe_k in range_constexpr(1, len(peer_sgprs)):
+                peer_base = (dest_pe_safe == fx.Int32(pe_k)).select(peer_sgprs[pe_k], peer_base)
         else:
             peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
         slot = dest_lid * fx.Int32(topk) + s
@@ -483,6 +488,16 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                             store_stage_scale(stage_buf, stage_off, e8m0)
 
                     stage_scale_if_leader()
+            elif const_expr(epi_lean):
+                # Every lane stores; non-leaders (and invalid rows) go out of bounds (no branch around the store).
+                scale_off = (scale_leader & valid).select(
+                    row_base
+                    + fx.Int32(N_OUT)
+                    + n_block_idx * fx.Int32(BN // 32)
+                    + lane // fx.Int32(scale_group_lanes),
+                    fx.Int32(comb_inp_nbytes),
+                )
+                store_peer(peer_base, scale_off, e8m0.to(fx.Int8), fx.Int8, 1, fp8_store_cm)
             else:
 
                 @flyc.jit
@@ -571,8 +586,9 @@ _G2_NUM_XCD = 8
 _G2_XCD_SCHED = 1
 _G2_XCD_GM = 32
 # The grouped walk wins at small M (t4224: -4%) but loses at large M, so it is
-# selected at runtime only when the padded m-block count is at most this.
-_G2_XCD_MAX_MBLOCKS = 2048
+# selected at runtime only when the padded m-block count is at most this many
+# per local expert (t4224 ~6/expert stays grouped; t16896 ~18 and t32768 ~33 do not).
+_G2_XCD_MAX_MBLOCKS_PER_EXPERT = 12
 
 
 # fmt: off
@@ -637,6 +653,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     if not 0 < _comb_inp_nbytes < _BUFFER_OFFSET_ABI_BYTES:
         raise ValueError("MegaMoE v2 stage2 P2P buffer exceeds the 32-bit buffer-resource ABI")
     _expert_offset = rank * experts
+    _epi_lean = p2p_quant_type == "fp8_blockwise_1x32" and scatter_vec == 8 and topk <= 8 and not g2_bf16_lds
     if runtime_pair_skip and fixed_slot_dispatch:
         raise ValueError("runtime pair skipping requires compact dispatch")
     _total_experts = npes * experts
@@ -648,6 +665,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                      and cu_num % _G2_NUM_XCD == 0 and cu_num >= 4 * _G2_NUM_XCD)
     xcd_chunks, xcd_workers = _G2_NUM_XCD, cu_num // _G2_NUM_XCD
     xcd_gm = max(1, _G2_XCD_GM * xcd_workers // 32)
+    xcd_max_mblocks = _G2_XCD_MAX_MBLOCKS_PER_EXPERT * experts
 
     @fx.struct
     class SharedStorage:
@@ -664,7 +682,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"_bf16lds{int(g2_bf16_lds)}_{p2p_quant_type}"
         f"_rps{int(runtime_pair_skip)}_rtv3{int(runtime_pair_skip)}"
         f"_sv{scatter_vec}_tb2_rsm1"
-        + (f"_xh{xcd_gm}t{_G2_XCD_MAX_MBLOCKS}" if xcd_sched else "")
+        + (f"_xh{xcd_gm}t{xcd_max_mblocks}" if xcd_sched else "")
+        + ("_el1" if _epi_lean else "")
     )
 
     # fmt: off
@@ -745,6 +764,11 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         p2p_table = ptr_buf_tensor(arg_p2p_comb_inp, fx.Int64)
         if tx_i32 < fx.Int32(npes):
             fx.ptr_store(p2p_table[tx_i32], meta.peer + tx_i32)
+        peer_sgprs = None
+        if const_expr(_epi_lean and npes <= 8):
+            # Uniform loads at kernel entry (before any store), held in SGPRs for every unit's epilogue.
+            peer_tab = global_typed_ptr(arg_p2p_comb_inp, T.i64, align=8)
+            peer_sgprs = [fx.Int64(rocdl.readfirstlane(T.i64, peer_tab[pe_k])) for pe_k in range(npes)]
 
         def issue_all_a_loads(m_row0):
             for slot in range_constexpr(kStages):
@@ -765,17 +789,20 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.ptr_store(stids_buf[sorted_pos], meta.packed + tx_i32)
                 fx.ptr_store(sweights_buf[sorted_pos], meta.weight + tx_i32)
             # fmt: off
-            accm_vecs, m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
+            accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
-                i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
-                a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
-                g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
+                i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX,
+                aStages=aStages, a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist,
+                g2_b2stage=g2_b2stage, g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
                 expert_offset=_expert_offset)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
                 comb_inp_nbytes=_comb_inp_nbytes, meta=meta, g2_bf16_lds=g2_bf16_lds,
-                p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec)
+                p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec,
+                # Lean FP8 epilogue: lane-fed route ids / weights (readlane), 4-lane scale max without the
+                # leader broadcast; bit-identical to the leader path (same E8M0 rule, topk <= 8).
+                epi_lean=_epi_lean, elem_view_stores=_epi_lean, peer_sgprs=peer_sgprs)
             # fmt: on
 
         def run_unskipped_unit(unit_bx, m_block_idx):
@@ -866,7 +893,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 u_rem = (bx_s < fx.Int32(cu_num)).select(u_rem, fx.Int32(0))
                 xcd_iters = (u_rem + fx.Int32(xcd_workers - 1)) // fx.Int32(xcd_workers)
                 not_skewed = max_expert_tiles * fx.Int32(4) <= total_stage1_tiles
-                use_xcd = (total_m_blocks <= fx.Int32(_G2_XCD_MAX_MBLOCKS)) & not_skewed
+                use_xcd = (total_m_blocks <= fx.Int32(xcd_max_mblocks)) & not_skewed
                 n_iters = use_xcd.select(xcd_iters, n_iters)
                 active = use_xcd | active
             for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
