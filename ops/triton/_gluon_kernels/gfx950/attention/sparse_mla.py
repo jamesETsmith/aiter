@@ -162,9 +162,26 @@ def _row_reduce_lds(cfg, x, red_smem, IS_MAX: gl.constexpr):
 
 
 @gluon.jit
-def _softmax_pv_shared(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem):
+def _softmax_pv_shared(
+    cfg,
+    S,
+    m_i,
+    l_i,
+    acc,
+    qk_scale,
+    kv_smem,
+    red_max,
+    red_sum,
+    p_smem,
+    excl=None,
+    L2D: gl.constexpr = False,
+):
     """Exact online-softmax step + PV where the row-sum partials and P share
-    one LDS barrier (separate buffers, so the max read does not fence them)."""
+    one LDS barrier (separate buffers, so the max read does not fence them).
+    excl (lazy overflow redo): elements already in acc against m_i; they count
+    in l_new but are left out of this step's MFMA operand.
+    L2D: l_i is a per-element [BM, BK] partial row sum in qk_layout (reduced
+    across lanes and warps once per segment), so no row-sum exchange here."""
     neg_inf = float("-inf")
     red_max.store(_row_partials(cfg, S, True))
     m_block = _row_partials_finish(cfg, red_max, True) * qk_scale
@@ -172,9 +189,16 @@ def _softmax_pv_shared(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_su
     m_new = gl.where(m_new > neg_inf, m_new, 0.0)
     p = gl.exp2(S * qk_scale - m_new[:, None])
     alpha = gl.exp2(m_i - m_new)
-    red_sum.store(_row_partials(cfg, p, False))
-    p_smem.store(p.to(gl.bfloat16))
-    l_new = l_i * alpha + _row_partials_finish(cfg, red_sum, False)
+    if not L2D:
+        red_sum.store(_row_partials(cfg, p, False))
+    if excl is not None:
+        p_smem.store(gl.where(excl, 0.0, p).to(gl.bfloat16))
+    else:
+        p_smem.store(p.to(gl.bfloat16))
+    if L2D:
+        l_new = l_i * alpha[:, None] + p
+    else:
+        l_new = l_i * alpha + _row_partials_finish(cfg, red_sum, False)
     p_dot = p_smem.load(cfg.p_layout)
     v = kv_smem.load(cfg.v_layout)
     alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
@@ -184,45 +208,66 @@ def _softmax_pv_shared(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_su
 
 
 @gluon.jit
-def _softmax_pv_lazy(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem):
+def _softmax_pv_lazy(
+    cfg,
+    S,
+    m_i,
+    l_i,
+    acc,
+    qk_scale,
+    kv_smem,
+    red_max,
+    red_sum,
+    p_smem,
+    L2D: gl.constexpr = False,
+):
     """Lazy step against the stale max m_i: P, its row sums and the per-warp
     row max excess all go through one barrier, and acc is left unscaled unless
     some row's max grew past 2^LAZY_T; past 2^LAZY_OVF the tile is redone
     exactly."""
     BM: gl.constexpr = cfg.BLOCK_M
     x = S * qk_scale - m_i[:, None]
-    p = gl.exp2(x)
+    # Per-element overflow mask (NaN and +inf fail it): the hot MFMA adds only
+    # the elements that are safe against m_i, so it does not wait on the
+    # CTA-wide dmax reduction; an overflowing tile adds the rest below.
+    ok = x <= LAZY_OVF
+    p = gl.where(ok, gl.exp2(x), 0.0)
     red_max.store(_row_partials(cfg, x, True))
-    red_sum.store(_row_partials(cfg, p, False))
+    if not L2D:
+        red_sum.store(_row_partials(cfg, p, False))
     p_smem.store(p.to(gl.bfloat16))
     lin: gl.constexpr = gl.to_linear_layout(cfg.qk_layout, [BM, cfg.BLOCK_K])
     REPL: gl.constexpr = _row_partials_repl_layout(lin, cfg.N_WARPS)
+    p_dot = p_smem.load(cfg.p_layout)
+    v = kv_smem.load(cfg.v_layout)
+    acc = gl.amd.cdna4.mfma(p_dot, v, acc)
     dall = red_max.load(REPL)
     # NaN (m_i = -inf with masked scores) and +inf fail this test.
     dmax = _rmax(_rmax(dall, 1), 0)
     ovf = not (dmax <= LAZY_OVF)
-    p_dot = p_smem.load(cfg.p_layout)
-    if ovf:
-        # Overflow: the hot MFMA adds 0 * V (acc is unchanged), then the tile
-        # is redone exactly below. Keeping one acc producer on the hot path
-        # spares the loop-carried acc copies a second MFMA site costs.
-        p_dot = gl.zeros_like(p_dot)
-    v = kv_smem.load(cfg.v_layout)
-    acc = gl.amd.cdna4.mfma(p_dot, v, acc)
     m_new = m_i
-    l_new = l_i + _row_partials_finish(cfg, red_sum, False)
+    if L2D:
+        l_new = l_i + p
+    else:
+        l_new = l_i + _row_partials_finish(cfg, red_sum, False)
     if dmax > LAZY_T:
         if dmax <= LAZY_OVF:
             # Rebase after the MFMA: P was valid against m_i.
             d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
             alpha = gl.exp2(-d)
             m_new = m_i + d
-            l_new = l_new * alpha
+            if L2D:
+                l_new = l_new * alpha[:, None]
+            else:
+                l_new = l_new * alpha
             alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
             acc = acc * alpha_pv[:, None]
     if ovf:
+        # acc holds the ok elements against m_i; the exact step rescales it to
+        # the new max and adds only the excluded elements.
         m_new, l_new, acc = _softmax_pv_shared(
-            cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+            cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem, ok,
+            L2D,
         )
     return m_new, l_new, acc
 
@@ -1543,13 +1588,16 @@ def _qkpv_lds(
             ),
         )
         if FIRST == 1:
-            # Peeled first tile of a segment: exact step only.
+            # Peeled first tile of a segment: exact step only. The peeled walk
+            # carries l per element (_dsv4_segment reduces it once).
             m_new, l_new, acc = _softmax_pv_shared(
-                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem,
+                None, True,
             )
         elif FIRST == 2:
             m_new, l_new, acc = _softmax_pv_lazy(
-                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem,
+                True,
             )
         else:
             if k_start == 0:
@@ -1563,43 +1611,44 @@ def _qkpv_lds(
                     cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
                 )
         return m_new, l_new, acc
-    # Online softmax in the base-2 exponent domain; m_i carries qk_scale
-    # (= scale * log2e [* k_scale for "fp8_scalar"]). max commutes with a positive
-    # scale, so scale the row max instead of every element of S; what is left,
-    # S * qk_scale - m_new, lowers to one FMA, and -inf columns stay -inf.
-    if red_smem is not None:
-        m_block = (
-            _row_reduce_lds(cfg, S, red_smem.slice(0, cfg.BLOCK_M), True) * qk_scale
-        )
     else:
-        m_block = _rmax(S, 1) * qk_scale
-    m_new = _max2(m_i, m_block)
-    m_new = gl.where(m_new > neg_inf, m_new, 0.0)
-    p = gl.exp2(S * qk_scale - m_new[:, None])
-    alpha = gl.exp2(m_i - m_new)
-    if red_smem is not None:
-        l_new = l_i * alpha + _row_reduce_lds(
-            cfg, p, red_smem.slice(cfg.BLOCK_M, cfg.BLOCK_M), False
-        )
-    else:
-        l_new = l_i * alpha + gl.sum(p, axis=1)
-    if cfg.ASYNC_LDS and cfg.RELAXED_LOAD:
-        v = gl.amd.cdna4.async_copy.load_shared_relaxed(kv_smem, cfg.v_layout)
-    else:
-        v = kv_smem.load(cfg.v_layout)
-    if cfg.ASYNC_LDS:
-        v = v.to(gl.float8e4nv, bitcast=True)
-    # "fp8_scalar": V was staged as raw fp8 code points; apply the per-tensor scale
-    # on the small side (p) and leave l scale-free: out = sum(p*s*V)/l exactly.
-    if seg.fmt.KIND == "fp8_scalar" and not cfg.FP8_MFMA:
-        p = p * v_scale
-    if cfg.FP8_MFMA:
-        p_dot = gl.convert_layout(p.to(gl.float8e4nv), cfg.p_layout)
-    else:
-        p_dot = gl.convert_layout(p.to(gl.bfloat16), cfg.p_layout)
-    alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
-    acc = acc * alpha_pv[:, None]
-    acc = gl.amd.cdna4.mfma(p_dot, v, acc)
+        # Online softmax in the base-2 exponent domain; m_i carries qk_scale
+        # (= scale * log2e [* k_scale for "fp8_scalar"]). max commutes with a positive
+        # scale, so scale the row max instead of every element of S; what is left,
+        # S * qk_scale - m_new, lowers to one FMA, and -inf columns stay -inf.
+        if red_smem is not None:
+            m_block = (
+                _row_reduce_lds(cfg, S, red_smem.slice(0, cfg.BLOCK_M), True) * qk_scale
+            )
+        else:
+            m_block = _rmax(S, 1) * qk_scale
+        m_new = _max2(m_i, m_block)
+        m_new = gl.where(m_new > neg_inf, m_new, 0.0)
+        p = gl.exp2(S * qk_scale - m_new[:, None])
+        alpha = gl.exp2(m_i - m_new)
+        if red_smem is not None:
+            l_new = l_i * alpha + _row_reduce_lds(
+                cfg, p, red_smem.slice(cfg.BLOCK_M, cfg.BLOCK_M), False
+            )
+        else:
+            l_new = l_i * alpha + gl.sum(p, axis=1)
+        if cfg.ASYNC_LDS and cfg.RELAXED_LOAD:
+            v = gl.amd.cdna4.async_copy.load_shared_relaxed(kv_smem, cfg.v_layout)
+        else:
+            v = kv_smem.load(cfg.v_layout)
+        if cfg.ASYNC_LDS:
+            v = v.to(gl.float8e4nv, bitcast=True)
+        # "fp8_scalar": V was staged as raw fp8 code points; apply the per-tensor scale
+        # on the small side (p) and leave l scale-free: out = sum(p*s*V)/l exactly.
+        if seg.fmt.KIND == "fp8_scalar" and not cfg.FP8_MFMA:
+            p = p * v_scale
+        if cfg.FP8_MFMA:
+            p_dot = gl.convert_layout(p.to(gl.float8e4nv), cfg.p_layout)
+        else:
+            p_dot = gl.convert_layout(p.to(gl.bfloat16), cfg.p_layout)
+        alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
+        acc = acc * alpha_pv[:, None]
+        acc = gl.amd.cdna4.mfma(p_dot, v, acc)
     return m_new, l_new, acc
 
 
@@ -2276,6 +2325,9 @@ def _dsv4_segment(
     PREFETCH: gl.constexpr = False,
     MASKED: gl.constexpr = False,
     ids0=None,
+    LAZY_FIRST: gl.constexpr = False,
+    L2D_IN: gl.constexpr = False,
+    L2D_OUT: gl.constexpr = False,
 ):
     """The fp8_dsv4_mla walk (UNI_TILE). ids0, if given, are tile lo's slot ids
     already read (the kernel issues them in the Q load's shadow). A tile's slot ids are read a tile ahead
@@ -2292,6 +2344,24 @@ def _dsv4_segment(
     MG: gl.constexpr = (
         MASKED and cfg.HAS_INVALID and seg.fmt.USE_BUFFER_LOAD and seg.fmt.DEQ != "asm"
     )
+    # Lazy-softmax programs peel each segment's exact first tile out of the
+    # loop, so acc has a single PV producer per loop iteration (same
+    # predicate as _qkpv_lds's LAZY).
+    PEEL: gl.constexpr = (
+        (not PREFETCH)
+        and (red_smem is not None)
+        and cfg.BLOCK_M == 64
+        and (not cfg.FP8_MFMA)
+        and (not cfg.ASYNC_LDS)
+        and seg.fmt.KIND == "fp8_dsv4_mla"
+    )
+    gl.static_assert(PEEL or not (L2D_IN or L2D_OUT), "per-element l needs PEEL")
+    if PEEL and not L2D_IN:
+        # Row sums ride per element through the peeled walk: the incoming l_i
+        # sits in column 0, and one cross-warp reduction (here, or after the
+        # next segment when L2D_OUT) replaces a row-sum exchange per tile.
+        col0 = gl.arange(0, BK, layout=gl.SliceLayout(0, cfg.qk_layout)) == 0
+        l_i = gl.where(col0[None, :], l_i[:, None], 0.0)
     n = (hi - lo + BK - 1) // BK
     if n > 0:
         base = seg.indices_ptr + seg.seg_start
@@ -2309,24 +2379,13 @@ def _dsv4_segment(
             target = _first_valid_slot(cfg, seg, gl.max(ids[0], axis=0), lo + BK, hi)
             n = gl.where(target < 0, 0, n)
             seg = _with_target(seg, target)
-        # Lazy-softmax programs peel each segment's exact first tile out of the
-        # loop, so acc has a single PV producer per loop iteration (same
-        # predicate as _qkpv_lds's LAZY).
-        PEEL: gl.constexpr = (
-            (not PREFETCH)
-            and (red_smem is not None)
-            and cfg.BLOCK_M == 64
-            and (not cfg.FP8_MFMA)
-            and (not cfg.ASYNC_LDS)
-            and seg.fmt.KIND == "fp8_dsv4_mla"
-        )
         if PEEL:
             if n > 0:
                 ids, m_i, l_i, acc = _dsv4_tile_step(
                     cfg, seg, base, lo, hi, offs_full, offs_rope, k_rng_slot,
                     k_rng_rope, k_rng_col, ids, MG, q_dot, q_rope_dot, m_i, l_i,
                     acc, head_mask, qk_scale, v_scale, kv_smem, rope_smem,
-                    red_smem, 1,
+                    red_smem, 2 if LAZY_FIRST else 1,
                 )
                 for t in range(1, n):
                     ids, m_i, l_i, acc = _dsv4_tile_step(
@@ -2418,6 +2477,8 @@ def _dsv4_segment(
                     hi,
                     red_smem,
                 )
+    if PEEL and not L2D_OUT:
+        l_i = _row_reduce_lds(cfg, l_i, red_smem.slice(0, cfg.BLOCK_M), False)
     return m_i, l_i, acc
 
 
@@ -2441,8 +2502,16 @@ def _segment(
     DSV4_PREFETCH: gl.constexpr,
     DSV4_MASKED: gl.constexpr = False,
     ids0=None,
+    LAZY_FIRST: gl.constexpr = False,
+    L2D_IN: gl.constexpr = False,
+    L2D_OUT: gl.constexpr = False,
 ):
-    """Walk keys [lo, hi) of one segment with its format's walk."""
+    """Walk keys [lo, hi) of one segment with its format's walk. LAZY_FIRST:
+    m_i already holds an earlier segment's max, so the peeled dsv4 walk takes
+    its first tile lazily too (overflow, incl. m_i = -inf, redoes it exactly).
+    L2D_IN / L2D_OUT: l_i arrives / leaves as the peeled dsv4 walk's
+    per-element [BM, BK] partial (consecutive dsv4 segments share one
+    reduction)."""
     if seg.fmt.KIND == "fp8_dsv4_mla":
         m_i, l_i, acc = _dsv4_segment(
             cfg,
@@ -2463,6 +2532,9 @@ def _segment(
             DSV4_PREFETCH,
             DSV4_MASKED,
             ids0,
+            LAZY_FIRST,
+            L2D_IN,
+            L2D_OUT,
         )
     elif cfg.ASYNC_LDS:
         m_i, l_i, acc = _async_segment(
@@ -3024,6 +3096,16 @@ def _sparse_mla(
                 [2 * BLOCK_M, cfg.N_WARPS],
                 gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0]),
             )
+            # Both segments take the peeled dsv4 walk: l stays per element
+            # from the main segment into the extra one.
+            P_L2D: gl.constexpr = (
+                (not DSV4_PREFETCH)
+                and BLOCK_M == 64
+                and (not cfg.FP8_MFMA)
+                and (not cfg.ASYNC_LDS)
+                and main_fmt.KIND == "fp8_dsv4_mla"
+                and extra_fmt.KIND == "fp8_dsv4_mla"
+            )
             t_main_seg = Seg(
                 main_fmt,
                 main_cache_ptr,
@@ -3054,6 +3136,9 @@ def _sparse_mla(
                 DSV4_PREFETCH,
                 DSV4_BIG,
                 t_main_ids0,
+                False,
+                False,
+                P_L2D,
             )
             t_extra_seg = Seg(
                 extra_fmt,
@@ -3085,6 +3170,9 @@ def _sparse_mla(
                 DSV4_PREFETCH,
                 DSV4_BIG,
                 t_extra_ids0,
+                True,
+                P_L2D,
+                False,
             )
             # Next token's Q and tile-0 slot ids, in the epilogue's shadow.
             if PERSIST_PREFETCH_Q:
