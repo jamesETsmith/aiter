@@ -544,6 +544,19 @@ class Cfg:
 
         # Warps tile N; past 16 heads they also tile M, 16 heads per warp.
         M_WARPS = max(1, min(BLOCK_M // 16, NUM_WARPS))
+        # 64-head dsv4 bf16 tiles at 8 warps: [2, 4] instead of [4, 2] halves the
+        # V tile each warp reads per PV (V is the largest LDS read stream); QK and
+        # PV keep one layout, so the softmax row-vector converts stay no-ops.
+        # Measured on case_01: 2.320 -> 2.251 ms, VGPRs 232 -> 244, no spills.
+        if (
+            DSV4_WALK
+            and BLOCK_M == 64
+            and KV_DIM == 512
+            and not FP8_MFMA
+            and not ASYNC_LDS
+            and NUM_WARPS == 8
+        ):
+            M_WARPS = 2
         self.N_WARPS = gl.constexpr(NUM_WARPS // M_WARPS)
         self.qk_layout = gl.constexpr(
             gl.amd.AMDMFMALayout(
@@ -616,11 +629,15 @@ class Cfg:
         # reads over all banks. Measured on case_01 (SQ_LDS_BANK_CONFLICT): the q pad
         # sets the Q-read conflicts (-31% vs [[128,8],[2048,8]]); every kv pad in
         # this family ties, while [[128,8]] alone or other intervals add conflicts.
+        # The kv pad's extra 16 every 16 rows breaks the r / r+19 aliasing of the
+        # transposed V reads (ds_read_b64_tr_b16): case_01 2.432 -> 2.320 ms and
+        # LDS bank conflicts ~25% -> ~8% of LDS active cycles. [2048, 16] in place
+        # of [4096, 16] and the same term on q_pad measured no better.
         WIDE_PAD = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512
         if DSV4_WALK:
             # Pad 8 (16 B, keeps 128-bit accesses aligned) every 128 elements: spreads
             # the 64 B-per-lane row stores and the 16x16x32 K / V reads over the banks.
-            kv_pad = [[128, 8], [4096, 16]] if WIDE_PAD else [[128, 8]]
+            kv_pad = [[128, 8], [4096, 16], [8192, 16]] if WIDE_PAD else [[128, 8]]
             self.kv_shared = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
                     kv_pad, [BLOCK_K, KV_DIM], [1, 0]
