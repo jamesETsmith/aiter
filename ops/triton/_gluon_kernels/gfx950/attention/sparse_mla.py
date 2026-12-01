@@ -2594,7 +2594,7 @@ def _inv_rope(x, cs_row, ROPE_DIM: gl.constexpr):
 
 
 @gluon.jit
-def _mxfp8(x, scale_ptr, h0, num_heads):
+def _mxfp8(x, scale_ptr, h0, num_heads, STORE_CACHE: gl.constexpr = ""):
     """MXFP8 of x [M, D] f32, heads h0 onwards of one row: one E8M0 byte per 32
     lanes, stored to scale_ptr [H, D // 32]. Returns the values to store as e4m3."""
     M: gl.constexpr = x.shape[0]
@@ -2611,6 +2611,7 @@ def _mxfp8(x, scale_ptr, h0, num_heads):
         ptr=scale_ptr,
         offsets=(hs[:, None] * (D // 32) + gs[None, :]).to(gl.int32),
         mask=(hs < num_heads)[:, None],
+        cache=STORE_CACHE,
     )
     # The reciprocal, since a divisor of 2^-127 would flush to zero.
     return gl.reshape(blocks * gl.exp2(127.0 - bits)[:, :, None], [M, D])
@@ -2634,6 +2635,7 @@ def _epilogue_store(
     ROPE_DIM: gl.constexpr,
     INV_ROPE: gl.constexpr,
     OUT_MXFP8: gl.constexpr,
+    STORE_CACHE: gl.constexpr = "",
 ):
     """Store x [M, D] (one query row, heads h0 onwards) as vLLM's pre-wo_a passes
     would: inverse RoPE (INV_ROPE), then e4m3 with an E8M0 byte per 32 lanes
@@ -2647,7 +2649,9 @@ def _epilogue_store(
     if INV_ROPE:
         x = _inv_rope(x, cs_row, ROPE_DIM)
     if OUT_MXFP8:
-        x = _mxfp8(x, scale_ptr + row.to(gl.int64) * scale_stride0, h0, num_heads)
+        x = _mxfp8(
+            x, scale_ptr + row.to(gl.int64) * scale_stride0, h0, num_heads, STORE_CACHE
+        )
     hs = h0 + gl.arange(0, M, layout=gl.SliceLayout(1, x.type.layout))
     ds = gl.arange(0, D, layout=gl.SliceLayout(0, x.type.layout))
     row_ptr = out_ptr + row.to(gl.int64) * out_stride0  # 32-bit offset would overflow
@@ -2656,6 +2660,7 @@ def _epilogue_store(
         ptr=row_ptr,
         offsets=(hs[:, None] * out_stride1 + ds[None, :]).to(gl.int32),
         mask=(hs < num_heads)[:, None],
+        cache=STORE_CACHE,
     )
 
 
@@ -2812,8 +2817,8 @@ def _sparse_mla(
     os_stride0: gl.constexpr = 0,
     INV_ROPE: gl.constexpr = False,
     OUT_MXFP8: gl.constexpr = False,
-    # PERSIST (DSV4_BIG only): a 1-D grid of persist_stride programs, each walking
-    # tokens pid, pid + persist_stride, ... < num_tokens.
+    # PERSIST (DSV4_BIG only): a 1-D grid of persist_stride programs walking the
+    # num_tokens tokens; each XCD takes a contiguous token range (see the walk).
     num_tokens=0,
     persist_stride=1,
     PERSIST: gl.constexpr = False,
@@ -3007,9 +3012,35 @@ def _sparse_mla(
         P_EPI_L: gl.constexpr = gl.BlockedLayout(
             [1, 32], [16, 4], [NUM_WARPS // cfg.N_WARPS, cfg.N_WARPS], [1, 0]
         )
-        # Token pid's prologue issues here; every later token's issues under the
-        # previous token's epilogue (bottom of the loop), carried in registers.
-        p_tok0 = gl.program_id(0)
+        # Token walk. Workgroups are dispatched round-robin over the XCDs by
+        # linear id, so XCD x holds programs x, x + 8, ... When the grid is a
+        # multiple of the XCD count (and is the stride), XCD x instead owns the
+        # contiguous token range [x * per_xcd, (x + 1) * per_xcd) and its
+        # programs walk it with stride grid / 8: every token sharing a window
+        # or many top-k rows with its neighbours runs on the same L2, and each
+        # round reuses the previous round's rows. Max tokens per program is
+        # ceil(ceil(N / 8) / (grid / 8)) = ceil(N / grid), as before.
+        P_NUM_XCDS: gl.constexpr = 8
+        # Q and the output are touched once per token; stream them past L2 so
+        # the gathered KV rows that neighbouring tokens reuse stay resident.
+        P_STREAM: gl.constexpr = ".cs"
+        P_Q_CACHE: gl.constexpr = ".cs"
+        p_pid = gl.program_id(0)
+        p_npg = gl.num_programs(0)
+        if (p_npg % P_NUM_XCDS == 0) & (p_npg == persist_stride):
+            p_per_xcd = (num_tokens + P_NUM_XCDS - 1) // P_NUM_XCDS
+            p_xcd = p_pid % P_NUM_XCDS
+            p_start = p_xcd * p_per_xcd + p_pid // P_NUM_XCDS
+            p_end = gl.minimum((p_xcd + 1) * p_per_xcd, num_tokens)
+            p_stride = p_npg // P_NUM_XCDS
+        else:
+            p_start = p_pid
+            p_end = num_tokens
+            p_stride = persist_stride
+        # Token p_start's prologue issues here; every later token's issues under
+        # the previous token's epilogue (bottom of the loop), carried in
+        # registers. Clamped so an empty program still loads in range.
+        p_tok0 = gl.minimum(p_start, num_tokens - 1)
         n_main_start = gl.load(main_indptr_ptr + p_tok0)
         n_main_len = gl.load(main_indptr_ptr + p_tok0 + 1) - n_main_start
         n_extra_start = gl.load(extra_indptr_ptr + p_tok0)
@@ -3024,7 +3055,7 @@ def _sparse_mla(
                 ).to(gl.int32),
                 mask=p_h_mask_q[:, None],
                 other=0.0,
-                cache=Q_CACHE,
+                cache=P_Q_CACHE,
             )
         n_mg, n_mr, n_mc = _dsv4_slot_ids(
             cfg,
@@ -3046,7 +3077,7 @@ def _sparse_mla(
             p_h_k_col,
             True,
         )
-        for tok in range(p_tok0, num_tokens, persist_stride):
+        for tok in range(p_start, p_end, p_stride):
             t_main_start = n_main_start
             t_main_len = n_main_len
             t_extra_start = n_extra_start
@@ -3063,13 +3094,13 @@ def _sparse_mla(
                     ).to(gl.int32),
                     mask=p_h_mask_q[:, None],
                     other=0.0,
-                    cache=Q_CACHE,
+                    cache=P_Q_CACHE,
                 )
             t_main_ids0 = (n_mg, n_mr, n_mc)
             t_extra_ids0 = (n_eg, n_er, n_ec)
             # Next token (clamped: the last iteration's prefetch is in range and
             # unused). Its indptr scalars issue now, well ahead of their use.
-            nxt = gl.minimum(tok + persist_stride, num_tokens - 1)
+            nxt = gl.minimum(tok + p_stride, num_tokens - 1)
             n_main_start = gl.load(main_indptr_ptr + nxt)
             n_main_len = gl.load(main_indptr_ptr + nxt + 1) - n_main_start
             n_extra_start = gl.load(extra_indptr_ptr + nxt)
@@ -3185,7 +3216,7 @@ def _sparse_mla(
                     ).to(gl.int32),
                     mask=p_h_mask_q[:, None],
                     other=0.0,
-                    cache=Q_CACHE,
+                    cache=P_Q_CACHE,
                 )
             n_mg, n_mr, n_mc = _dsv4_slot_ids(
                 cfg,
@@ -3244,6 +3275,7 @@ def _sparse_mla(
                 ROPE_DIM,
                 INV_ROPE,
                 OUT_MXFP8,
+                P_STREAM,
             )
         return
 
