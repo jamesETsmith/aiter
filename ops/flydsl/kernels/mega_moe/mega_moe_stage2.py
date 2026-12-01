@@ -799,7 +799,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("_el1" if _epi_lean else "")
         + (f"_dfs{rows_per_pair}p{''.join(map(str, _DEFERRED_POINTS))}_dsr1pd2" if deferred else "")
         + (f"_grp1mk{group_min_k}" if group else "")
-        + ("_gsf1" if fused_gs else "")
+        + ("_gsf1pk1" if fused_gs else "")
         + ("_rmw1" if fused_gs and _G2_ROUND_MAJOR_WALK else "")
     )
 
@@ -975,9 +975,33 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             so = leader.select(dst_row + fx.Int32(N_OUT) + nb * fx.Int32(16) + lane // fx.Int32(4), oob)
             store_peer_ev(dst_base, so, e8m0.to(fx.Int8), fx.Int8, 1)
 
-        def group_arrive(key):
+        def pend_addr():
+            # Spare tail (past its two stash rows) of the wave's first stash slab row: one completed-chunk key per
+            # lane, parked from a unit's arrival until the next unit's head (wave-private; the epilogue's C-shuffle
+            # writes to it end before the wave's own epilogue reads, as for the stash rows).
+            return lds_base_i32 + stash_addr(fx.Int32(0)) + fx.Int32(2 * _STASH_ROW_BYTES) + lane * fx.Int32(4)
+
+        def pending_keys():
+            """The parked completed-chunk keys (uniform; < 0: none), read before the unit's A DMA is issued."""
+            v = fx.Int32(lds_vec_load(pend_addr(), fx.Int32(0), T.i32, T.i32))
+            return [fx.Int32(rocdl.readlane(T.i32, v, i)) for i in range_constexpr(stash_rows)]
+
+        def serve_keys(ks):
+            for i in range_constexpr(stash_rows):
+                k_i = ks[i]
+                if k_i >= fx.Int32(0):
+                    c_i = k_i.shrui(fx.Int32(6))
+                    nb_i = c_i & fx.Int32(15)
+                    rl_i = c_i.shrui(fx.Int32(4))
+                    lid_i = rl_i & fx.Int32(max_tok - 1)
+                    region_i = rl_i.shrui(fx.Int32(log2_max_tok))
+                    group_serve(region_i, lid_i, nb_i, k_i & fx.Int32(63))
+
+        def group_arrive(key, park=False):
             """Count the partial rows of ``key`` (from group_keys, read before their stores were issued) and send
-            every chunk this wave completes. Counters return to zero when their chunk completes."""
+            every chunk this wave completes. Counters return to zero when their chunk completes. park: leave the
+            completed chunks' keys in LDS for the next unit's head (or the final drain) to serve, so their summing
+            loads overlap that unit's A prologue DMA instead of a dependent round trip of their own."""
             valid = key >= fx.Int32(0)
             ks = valid.select(key, fx.Int32(0))
             mem = ks & fx.Int32(63)
@@ -995,15 +1019,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             if done:
                 comm_ops.atomic_add_agent(caddr, fx.Int32(0) - need)
             done_i = done.select(ks, fx.Int32(-1))
-            for i in range_constexpr(stash_rows):
-                k_i = fx.Int32(rocdl.readlane(T.i32, done_i, i))
-                if k_i >= fx.Int32(0):
-                    c_i = k_i.shrui(fx.Int32(6))
-                    nb_i = c_i & fx.Int32(15)
-                    rl_i = c_i.shrui(fx.Int32(4))
-                    lid_i = rl_i & fx.Int32(max_tok - 1)
-                    region_i = rl_i.shrui(fx.Int32(log2_max_tok))
-                    group_serve(region_i, lid_i, nb_i, k_i & fx.Int32(63))
+            if const_expr(park):
+                fx.ptr_store(done_i, lds_typed_ptr(pend_addr(), T.i32, align=4))
+            else:
+                serve_keys([fx.Int32(rocdl.readlane(T.i32, done_i, i)) for i in range_constexpr(stash_rows)])
 
         def stash_read(row):
             """LDS reads of stash row ``row`` (runtime i32): its payload and scale / row-value dwords."""
@@ -1061,6 +1080,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             for r in range_constexpr(stash_rows):
                 stash_write(r, fx.Vector.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32),
                     fx.Int32(_comb_inp_nbytes))
+            if const_expr(fused_gs):
+                fx.ptr_store(fx.Int32(-1), lds_typed_ptr(pend_addr(), T.i32, align=4))
 
         def issue_all_a_loads(m_row0):
             for slot in range_constexpr(kStages):
@@ -1111,7 +1132,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 stash_write=stash_write if const_expr(deferred) else None, group_partial=group,
                 group_rank=rank, group_min_k=group_min_k)
             if const_expr(fused_gs):
-                group_arrive(gkey)
+                group_arrive(gkey, park=True)
             # fmt: on
 
         def run_unskipped_unit(unit_bx, m_block_idx):
@@ -1146,8 +1167,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     first_src = stids_buf[m_row]
                     skip = (first_src == fx.Int32(npes * max_tok)).select(fx.Int32(1), skip)
             if skip == fx.Int32(0):
+                pk = pending_keys() if const_expr(fused_gs) else None
+                rocdl.sched_barrier(0)
                 issue_all_a_loads(m_row)
                 rocdl.sched_barrier(0)
+                if const_expr(fused_gs):
+                    # The previous unit's completed chunks, behind this unit's A prologue DMA.
+                    serve_keys(pk)
+                    rocdl.sched_barrier(0)
                 run_unit(unit_bx, m_block_idx, trb_v, eid_raw)
 
         cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
@@ -1301,6 +1328,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     run_unskipped_unit(unit_bx, m_block)
         if const_expr(deferred):
             # The last unit's rows (sentinels if this WG ran none) have no next K-loop to ride in.
+            if const_expr(fused_gs):
+                serve_keys(pending_keys())
             drain_stash()
             if const_expr(fused_gs):
                 group_arrive(group_keys())
