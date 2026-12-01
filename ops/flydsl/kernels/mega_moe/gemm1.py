@@ -78,7 +78,7 @@ class _LdsF32View:
 def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
     a_scale_lds, a_lds_i32, K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, pipe_weights,
     mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero=False,
-    row_map=None):
+    row_map=None, tile_row_base_pre=None):
 # fmt: on
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
@@ -89,7 +89,11 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     )
     SB_STATE_END = B_STATE_END + NUM_B_SCALE
     last = fx.Int32(K_ITERS - 1)
-    tile_row_base = trb_rsrc[m_tile]
+    # tile_row_base_pre: the caller already loaded trb_rsrc[m_tile] (in its first metadata batch).
+    if const_expr(tile_row_base_pre is None):
+        tile_row_base = trb_rsrc[m_tile]
+    else:
+        tile_row_base = tile_row_base_pre
     tile_input_base = tile_row_base
     if const_expr(indirect_input):
         tile_input_base = tib_rsrc[m_tile]
@@ -102,6 +106,9 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
         row_map["wait"](a_srcs)
         a_gather.for_tile(tile_row_base, None, row_map, a_srcs)
     else:
+        if const_expr(pipe_weights):
+            # Indexed + packed A scales: issue their srcmap words in the same batch as the A gather's.
+            a_scale.preload(tile_input_base)
         a_gather.for_tile(tile_input_base)
     if const_expr(pipe_weights):
         if const_expr(async_a_copy):
@@ -563,7 +570,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         m_tile, _n = _decode(flat)
         return sched.expert_of(m_tile)
 
-    def do_scheduled_tile(flat):
+    def do_scheduled_tile(flat, expert_pre=None, trb_pre=None):
         m_tile, n_tile = _decode(flat)
         n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
         meta = None
@@ -571,6 +578,8 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             # (local expert, tile row base, valid rows) from the CTA's own plan.
             expert, trb, rows = plan_lookup(m_tile)
             meta = (trb, rows)
+        elif const_expr(expert_pre is not None):
+            expert = expert_pre
         else:
             expert = sched.expert_of(m_tile)
         # fmt: off
@@ -585,7 +594,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
             a_scale_lds, a_lds_i32, k_iters, m_repeat, num_acc_n,
             a_k_step_bytes, pipe_weights, mfma_amajor, async_a_copy,
-            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map)
+            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map, trb_pre)
         # fmt: on
 
     if const_expr(bool(tail_short_rows)):
@@ -688,14 +697,13 @@ def _build_tail_runner(tiers, do_full_tile, decode, sched, n_wave_base, make_epi
         mfma_t = MfmaScaleGU(m_repeat=rep, num_acc_n=num_acc_n)
         epi_t = make_epilogue(rep, rows, True)
 
-        def run(flat, _g=a_gather_t, _s=a_scale_t, _m=mfma_t, _e=epi_t, _r=rep):
+        def run(flat, expert, trb, _g=a_gather_t, _s=a_scale_t, _m=mfma_t, _e=epi_t, _r=rep):
             m_tile, n_tile = decode(flat)
             n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
-            expert = sched.expert_of(m_tile)
             # fmt: off
             do_tile(m_tile, n_tile_base, expert, sched, _g, a_s2r, b_loader, b_scale, _s, _m, _e, a_buf,
                 a_scale_lds, a_lds_i32, k_iters, _r, num_acc_n, a_k_step_bytes, pipe_weights, mfma_amajor,
-                async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, None)
+                async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, None, trb)
             # fmt: on
 
         runners.append(run)
@@ -703,28 +711,30 @@ def _build_tail_runner(tiers, do_full_tile, decode, sched, n_wave_base, make_epi
     assert len(tiers) <= 2
 
     @flyc.jit
-    def run_tile(flat: fx.Int32, tier: fx.Int32):
+    def run_tile(flat: fx.Int32, tier: fx.Int32, expert: fx.Int32, trb: fx.Int32):
         # tier: index of the smallest tier the tile fits, len(tiers) for a full tile.
         if tier == fx.Int32(0):
-            runners[0](flat)
+            runners[0](flat, expert, trb)
         else:
             if const_expr(len(tiers) > 1):
                 if tier == fx.Int32(1):
-                    runners[1](flat)
+                    runners[1](flat, expert, trb)
                 else:
-                    do_full_tile(flat)
+                    do_full_tile(flat, expert, trb)
             else:
-                do_full_tile(flat)
+                do_full_tile(flat, expert, trb)
 
     def do_tail_scheduled_tile(flat):
         m_tile = flat // fx.Int32(n_tiles)
         trb = fx.Int32(rocdl.readfirstlane(T.i32, trb_rsrc[m_tile]))
+        # Loaded with trb (one batch) rather than after the tier branch.
+        expert = fx.Int32(rocdl.readfirstlane(T.i32, sched.expert_of(m_tile)))
         tier = fx.Int32(len(tiers))
         for i in range_constexpr(len(tiers) - 1, -1, -1):
             word = fx.Int32(rocdl.readfirstlane(T.i32, row_map_rsrc[trb + fx.Int32(tiers[i])]))
             is_pad = (word & fx.Int32(0xFFFFFF)) >= fx.Int32(invalid_source)
             tier = is_pad.select(fx.Int32(i), tier)
-        run_tile(flat, tier)
+        run_tile(flat, tier, expert, trb)
 
     return do_tail_scheduled_tile
 
