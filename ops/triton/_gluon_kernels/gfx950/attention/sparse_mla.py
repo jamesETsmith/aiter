@@ -484,12 +484,19 @@ class Cfg:
                 order=[1, 0],
             )
         )
+        # 64-head dsv4 tiles: a 512-wide row padded 8 per 128 has a 272-dword pitch
+        # (16 mod 64 banks), so rows r, r+4 and r+16 start on the same bank. An extra
+        # 8 every 4 rows and 16 every 16 rows give row starts 16r + 4(r/4) + 8(r/16)
+        # mod 64: distinct for the 16-row K / Q b128 reads and tiling all banks for
+        # the V tr-b64 half-waves. Pads sit on 128-element / row boundaries.
+        WIDE_PAD = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512
         if DSV4_WALK:
             # Pad 8 (16 B, keeps 128-bit accesses aligned) every 128 elements: spreads
             # the 64 B-per-lane row stores and the 16x16x32 K / V reads over the banks.
+            kv_pad = [[128, 8], [2048, 8], [8192, 16]] if WIDE_PAD else [[128, 8]]
             self.kv_shared = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
-                    [[128, 8]], [BLOCK_K, KV_DIM], [1, 0]
+                    kv_pad, [BLOCK_K, KV_DIM], [1, 0]
                 )
             )
         elif STAGED_K32 and not FP8_MFMA:
@@ -513,9 +520,11 @@ class Cfg:
         # separate rope part stays in registers.
         Q_LDS = BLOCK_M >= 64 and not FP8_MFMA
         self.Q_LDS = gl.constexpr(Q_LDS)
+        # Q only has the 16-row b128 read, so the 4-row term alone is enough.
+        q_pad = [[128, 8], [2048, 8]] if WIDE_PAD else [[128, 8]]
         self.q_shared = gl.constexpr(
             gl.PaddedSharedLayout.with_identity_for(
-                [[128, 8]], [BLOCK_M, KV_DIM], [1, 0]
+                q_pad, [BLOCK_M, KV_DIM], [1, 0]
             )
         )
         # The rope buffer (K-only) exists when ROPE_SEPARATE, dead otherwise.
