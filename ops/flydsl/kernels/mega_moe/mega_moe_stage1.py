@@ -241,18 +241,6 @@ def compile_mega_moe_stage1(
         fz_mtpr, fz_npes, fz_epr, fz_k, fz_tile_m, fz_nbytes, inter_dim // out_pack, use_tile_resource
     )
 
-    @fx.struct
-    class SharedStorage:
-        pool: fx.Array[fx.Int8, lds_pool_bytes, 16]
-        A_scale: fx.Array[fx.Int8, n_scale_bytes, 16]
-        # Block-wide broadcast slots. They must not alias ``pool``: the A tile's
-        # LDS DMA and the GEMM1 C tile reuse pool while slower waves may still
-        # be reading a broadcast value (a lagging wave then read A bytes as its
-        # tile index and loaded weights from a garbage expert).
-        bc_ticket: fx.Array[fx.Int8, 16, 16]
-        bc_work: fx.Array[fx.Int8, 16, 16]
-        bc_sched: fx.Array[fx.Int8, 16, 16]
-
     # Paired GEMM1 K loop for fixed-slot tiles with LDS-DMA A copies; compact
     # prefill is slower with it (its 8-wave tiles already hide the latency).
     PAIR_K = fixed_slot_dispatch and async_a_copy
@@ -285,6 +273,37 @@ def compile_mega_moe_stage1(
     # slots lose 3-4%; the 4K bucket keeps the shard order (+0.3-1% with XCD).
     XCD_WINDOW = READY_ORDER_MIN_M_TILES > 0
     XCD_WINDOW_M = 8
+    # Expert-aligned XCD walk (replaces the 8-m-tile windows when the planner's
+    # per-expert tile ends cover every m-tile): head h serves local experts
+    # h, h+8, ... in order; each expert is split into balanced m-groups of at
+    # most XE_GM tiles, walked n-outer / m-inner, so one XCD's L2 holds one
+    # expert's W13 panels instead of two per straddling window.
+    XE_WALK = XCD_WINDOW
+    # Measured vs the window walk (t4224/t16896/t32768 ms): GM 9 1.768-1.780 /
+    # 5.302-5.324 / 10.00-10.02 vs 1.803-1.809 / 5.356-5.359 / 10.01-10.05;
+    # GM 4 and 16 within noise; one group per expert (GM 32) no better.
+    # Enabled at every non-skewed size (MIN 0): t4224 -2% vs the shard order.
+    XE_GM = 9
+    XE_INTERLEAVE = True
+    XE_MIN_M_TILES = 0
+    XE_EPX = -(-int(fz_epr) // 8)
+    XE_TAB_STRIDE = 16
+    assert XE_EPX < XE_TAB_STRIDE
+    XE_TAB_BYTES = (3 * 8 * XE_TAB_STRIDE * 4) if XE_WALK else 16
+
+    @fx.struct
+    class SharedStorage:
+        pool: fx.Array[fx.Int8, lds_pool_bytes, 16]
+        A_scale: fx.Array[fx.Int8, n_scale_bytes, 16]
+        # Block-wide broadcast slots. They must not alias ``pool``: the A tile's
+        # LDS DMA and the GEMM1 C tile reuse pool while slower waves may still
+        # be reading a broadcast value (a lagging wave then read A bytes as its
+        # tile index and loaded weights from a garbage expert).
+        bc_ticket: fx.Array[fx.Int8, 16, 16]
+        bc_work: fx.Array[fx.Int8, 16, 16]
+        bc_sched: fx.Array[fx.Int8, 16, 16]
+        # Expert-walk tables: [start | m | prefix units][head][slot] (Int32).
+        xe_tab: fx.Array[fx.Int8, XE_TAB_BYTES, 16]
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -308,6 +327,7 @@ def compile_mega_moe_stage1(
         f"{'_ac32' if NARROW_FINAL_A else ''}"
         f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
         f"{f'_xw{XCD_WINDOW_M}' if XCD_WINDOW else ''}"
+        f"{f'_xe{XE_GM}i{int(XE_INTERLEAVE)}m{XE_MIN_M_TILES}' if XE_WALK else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -582,6 +602,45 @@ def compile_mega_moe_stage1(
                 comm_ops.fence_agent_acquire()
         fx.barrier()
 
+        if const_expr(compact_dispatch and XE_WALK):
+            # Per-head expert tables from the planner's cumulative per-expert
+            # tile ends (written before PLAN_READY): thread h < 8 builds head h.
+            xe_tab = fx.recast_iter(fx.Int32, lds.xe_tab.ptr)
+            ete_g = ptr_buf_tensor(_disp_ptr(DispatchSlot.EXPERT_TILE_END), fx.Int32)
+            if tid < fx.Int32(8):
+                xe_p = fx.Int32(0)
+                for j in range_constexpr(XE_EPX):
+                    e_j = tid + fx.Int32(8 * j)
+                    e_ok = e_j < fx.Int32(fz_epr)
+                    e_s = e_ok.select(e_j, fx.Int32(fz_epr - 1))
+                    e_p = (e_s > fx.Int32(0)).select(e_s - fx.Int32(1), fx.Int32(0))
+                    end_j = ete_g[e_s]
+                    beg_raw = ete_g[e_p]
+                    beg_j = (e_s > fx.Int32(0)).select(beg_raw, fx.Int32(0))
+                    m_raw = end_j - beg_j
+                    m_j = (e_ok & (m_raw > fx.Int32(0))).select(m_raw, fx.Int32(0))
+                    slot = tid * fx.Int32(XE_TAB_STRIDE) + fx.Int32(j)
+                    fx.ptr_store(
+                        Vec.from_elements([beg_j], fx.Int32),
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot)),
+                    )
+                    fx.ptr_store(
+                        Vec.from_elements([m_j], fx.Int32),
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot + fx.Int32(8 * XE_TAB_STRIDE))),
+                    )
+                    fx.ptr_store(
+                        Vec.from_elements([xe_p], fx.Int32),
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot + fx.Int32(16 * XE_TAB_STRIDE))),
+                    )
+                    xe_p = xe_p + m_j * fx.Int32(N_TILES)
+                tslot = tid * fx.Int32(XE_TAB_STRIDE) + fx.Int32(16 * XE_TAB_STRIDE + XE_EPX)
+                fx.ptr_store(
+                    Vec.from_elements([xe_p], fx.Int32),
+                    fx.add_offset(xe_tab, fx.make_int_tuple(tslot)),
+                )
+            fx.barrier()
+            ete_last = ete_g[fx.Int32(fz_epr - 1)]
+
         num_valid = nv_rsrc[fx.Int32(0)]
         num_m_tiles = ceildiv(num_valid, fx.Int32(sort_block_m))
         total_work = num_m_tiles * fx.Int32(N_TILES)
@@ -595,6 +654,13 @@ def compile_mega_moe_stage1(
             if const_expr(XCD_WINDOW):
                 use_xcd = (max_expert_tiles * fx.Int32(4) < num_m_tiles) & (
                     num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
+                )
+            if const_expr(XE_WALK):
+                xe_on = (ete_last == num_m_tiles) & (num_m_tiles > fx.Int32(0))
+                use_xcd = use_xcd | (
+                    (max_expert_tiles * fx.Int32(4) < num_m_tiles)
+                    & (num_m_tiles >= fx.Int32(XE_MIN_M_TILES))
+                    & xe_on
                 )
             elif const_expr(READY_ORDER_MIN_M_TILES > 0):
                 use_ready_order = use_ready_order | (
@@ -650,6 +716,53 @@ def compile_mega_moe_stage1(
                         comm_ops.fence_system_acquire()
                     _do_scheduled_tile(work)
 
+        if const_expr(XE_WALK):
+            def _xe_ld(slot):
+                return Vec(
+                    fx.make_view(
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot)),
+                        fx.make_layout(1, 1),
+                    ).load()
+                )[0]
+
+            def _xe_decode(xsh, xj, win_cand, win_ok):
+                # Unit xj of head xsh -> flat work (m_tile * N_TILES + n).
+                tb = xsh * fx.Int32(XE_TAB_STRIDE)
+                pb = tb + fx.Int32(16 * XE_TAB_STRIDE)
+                xjj = fx.Int32(0)
+                for j in range_constexpr(1, XE_EPX):
+                    pj = _xe_ld(pb + fx.Int32(j))
+                    xjj = xjj + (pj <= xj).select(fx.Int32(1), fx.Int32(0))
+                xs = _xe_ld(tb + xjj)
+                xm = _xe_ld(tb + fx.Int32(8 * XE_TAB_STRIDE) + xjj)
+                xp = _xe_ld(pb + xjj)
+                xtot = _xe_ld(pb + fx.Int32(XE_EPX))
+                xv = xj - xp
+                xg_n = (xm + fx.Int32(XE_GM - 1)) // fx.Int32(XE_GM)
+                xg_n = (xg_n > fx.Int32(0)).select(xg_n, fx.Int32(1))
+                xq = xm // xg_n
+                xq = (xq > fx.Int32(0)).select(xq, fx.Int32(1))
+                xrem = xm - xq * xg_n
+                xrem = (xrem > fx.Int32(0)).select(xrem, fx.Int32(0))
+                xb = xv // fx.Int32(N_TILES)
+                x_big = xrem * (xq + fx.Int32(1))
+                xg = (xb < x_big).select(
+                    xb // (xq + fx.Int32(1)), xrem + (xb - x_big) // xq
+                )
+                x_lo = (xg < xrem).select(xg, xrem)
+                xbg = xg * xq + x_lo
+                xsz = (xg < xrem).select(xq + fx.Int32(1), xq)
+                xwv = xv - xbg * fx.Int32(N_TILES)
+                xn = xwv // xsz
+                xim = xwv - xn * xsz
+                if const_expr(XE_INTERLEAVE):
+                    xmb = xs + xg + xim * xg_n
+                else:
+                    xmb = xs + xbg + xim
+                e_cand = xmb * fx.Int32(N_TILES) + xn
+                e_ok = (xj < xtot) & (xj >= fx.Int32(0))
+                return xe_on.select(e_cand, win_cand), xe_on.select(e_ok, win_ok)
+
         while consumer_active:
             if tid == fx.Int32(0):
                 first_work = fx.Int32(0)
@@ -687,6 +800,8 @@ def compile_mega_moe_stage1(
                                 xok = (xwin < nwin) & (
                                     xr < xwe * fx.Int32(N_TILES)
                                 )
+                                if const_expr(XE_WALK):
+                                    xcand, xok = _xe_decode(xsh, xj, xcand, xok)
                                 xflat = xok.select(xcand, total_work)
                         first_work = xflat
                     elif use_ready_order:
