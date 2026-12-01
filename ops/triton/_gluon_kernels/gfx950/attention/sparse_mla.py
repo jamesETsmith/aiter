@@ -1865,9 +1865,12 @@ def _dsv4_gather(
     k_rng_rope,
     k_rng_col,
     slots,
+    MASKED_GATHER: gl.constexpr = False,
 ):
     """Issue one fp8_dsv4_mla tile's gathers from slot ids read a tile earlier.
-    Returns (x, sc, k_rope, valid), valid in the score-column layout."""
+    Returns (x, sc, k_rope, valid), valid in the score-column layout.
+    MASKED_GATHER (buffer loads only): sentinel and past-the-end lanes load 0 via
+    an out-of-range offset instead of gathering seg.target."""
     SHIFT: gl.constexpr = seg.fmt.BLOCK_SIZE.bit_length() - 1
     gl.static_assert(
         seg.fmt.BLOCK_SIZE == 1 << SHIFT, "fp8_dsv4_mla pages must be a power of two"
@@ -1878,12 +1881,24 @@ def _dsv4_gather(
     s_g, s_r, s_c = slots
     if not fmt.USE_BUFFER_LOAD:
         cs0 = cs0.to(gl.int64)  # >2 GB cache: 64-bit gather offsets
+    MG: gl.constexpr = MASKED_GATHER and cfg.HAS_INVALID
+    m_g = None
+    m_r = None
     if cfg.HAS_INVALID:
-        # as in _slots: sentinels gather the target, the score mask drops them
         v_g = (k_start + k_rng_slot < seg_hi) & (s_g >= 0)
-        s_g = gl.where(v_g, s_g, seg.target)
         v_r = (k_start + k_rng_rope < seg_hi) & (s_r >= 0)
-        s_r = gl.where(v_r, s_r, seg.target)
+        if MG:
+            # Masked lanes read 0 (nope, scale code and rope all 0, so the
+            # dequantized row is 0); the score mask drops them.
+            gl.static_assert(fmt.USE_BUFFER_LOAD, "MASKED_GATHER needs buffer loads")
+            s_g = gl.where(v_g, s_g, 0)
+            s_r = gl.where(v_r, s_r, 0)
+            m_g = v_g[:, None]
+            m_r = v_r[:, None]
+        else:
+            # as in _slots: sentinels gather the target, the score mask drops them
+            s_g = gl.where(v_g, s_g, seg.target)
+            s_r = gl.where(v_r, s_r, seg.target)
         valid = (k_start + k_rng_col < seg_hi) & (s_c >= 0)
     else:
         valid = k_start + k_rng_col < seg_hi
@@ -1925,6 +1940,7 @@ def _dsv4_gather(
             scl_row,
             offs_full // 64,
             fmt.USE_BUFFER_LOAD,
+            mask=m_g,
             CACHE=cfg.GATHER_CACHE,
         )
     if fmt.DEQ == "asm":
@@ -1945,6 +1961,7 @@ def _dsv4_gather(
             nope_row,
             offs_full,
             fmt.USE_BUFFER_LOAD,
+            mask=m_g,
             CACHE=cfg.GATHER_CACHE,
         )
     k_rope = _cache_load(
@@ -1952,6 +1969,7 @@ def _dsv4_gather(
         bgr * (cs0 // 2) + pgr * fmt.TOK_U16 + fmt.ROPE_U16_OFF,
         offs_rope,
         fmt.USE_BUFFER_LOAD,
+        mask=m_r,
         CACHE=cfg.GATHER_CACHE,
     )
     return x_u8, sc, k_rope, valid
@@ -1988,6 +2006,7 @@ def _dsv4_segment(
     rope_smem,
     red_smem=None,
     PREFETCH: gl.constexpr = False,
+    MASKED: gl.constexpr = False,
 ):
     """The fp8_dsv4_mla walk (UNI_TILE). A tile's slot ids are read a tile ahead
     of its gathers; PREFETCH also issues the gathers a tile ahead, after staging
@@ -1998,6 +2017,11 @@ def _dsv4_segment(
     k_rng_slot = gl.arange(0, BK, layout=cfg.slot_l)
     k_rng_rope = gl.arange(0, BK, layout=gl.SliceLayout(1, cfg.gather_rope_l))
     k_rng_col = gl.arange(0, BK, layout=gl.SliceLayout(0, cfg.qk_layout))
+    # Masked gathers need no sentinel target, so the cross-warp search for one
+    # (and its barrier) goes; an all-sentinel segment then walks with P = 0.
+    MG: gl.constexpr = (
+        MASKED and cfg.HAS_INVALID and seg.fmt.USE_BUFFER_LOAD and seg.fmt.DEQ != "asm"
+    )
     n = (hi - lo + BK - 1) // BK
     if n > 0:
         base = seg.indices_ptr + seg.seg_start
@@ -2006,7 +2030,7 @@ def _dsv4_segment(
             ids1 = _dsv4_slot_ids(
                 cfg, base, lo + BK, hi, k_rng_slot, k_rng_rope, k_rng_col
             )
-        if cfg.HAS_INVALID:
+        if cfg.HAS_INVALID and not MG:
             # Sentinels gather the first tile's largest slot id; only an all-sentinel
             # first tile searches further.
             target = _first_valid_slot(cfg, seg, gl.max(ids[0], axis=0), lo + BK, hi)
@@ -2025,6 +2049,7 @@ def _dsv4_segment(
                     k_rng_rope,
                     k_rng_col,
                     ids,
+                    MG,
                 )
                 ids = ids1
             for t in range(n):
@@ -2041,6 +2066,7 @@ def _dsv4_segment(
                         k_rng_rope,
                         k_rng_col,
                         ids,
+                        MG,
                     )
                 _stage(
                     cfg,
@@ -2066,6 +2092,7 @@ def _dsv4_segment(
                         k_rng_rope,
                         k_rng_col,
                         ids,
+                        MG,
                     )
                     ids = _dsv4_slot_ids(
                         cfg, base, k_t + 2 * BK, hi, k_rng_slot, k_rng_rope, k_rng_col
@@ -2113,6 +2140,7 @@ def _segment(
     rope_smem,
     red_smem,
     DSV4_PREFETCH: gl.constexpr,
+    DSV4_MASKED: gl.constexpr = False,
 ):
     """Walk keys [lo, hi) of one segment with its format's walk."""
     if seg.fmt.KIND == "fp8_dsv4_mla":
@@ -2133,6 +2161,7 @@ def _segment(
             rope_smem,
             red_smem,
             DSV4_PREFETCH,
+            DSV4_MASKED,
         )
     elif cfg.ASYNC_LDS:
         m_i, l_i, acc = _async_segment(
@@ -2435,6 +2464,16 @@ def _sparse_mla(
         )
     )
     BF16_GATHER: gl.constexpr = STAGED_K32 and MAIN_FMT == "bf16"
+    # The 64-head, no-split dsv4 instance (prefill: one token per program, both
+    # segments fp8_dsv4_mla).
+    DSV4_BIG: gl.constexpr = (
+        BLOCK_M == 64
+        and HAS_EXTRA
+        and not SPLIT_K
+        and not ADAPTIVE_SPLITS
+        and MAIN_FMT == "fp8_dsv4_mla"
+        and EXTRA_FMT == "fp8_dsv4_mla"
+    )
     gl.static_assert(
         UNI_TILE or (MAIN_FMT != "fp8_scalar" and MAIN_FMT != "fp8_dsv32_mla"),
         "tensor/dsmla formats require UNI_TILE=1",
@@ -2773,6 +2812,7 @@ def _sparse_mla(
         rope_smem,
         red_smem,
         DSV4_PREFETCH,
+        DSV4_BIG,
     )
 
     if HAS_EXTRA:
@@ -2811,6 +2851,7 @@ def _sparse_mla(
             rope_smem,
             red_smem,
             DSV4_PREFETCH,
+            DSV4_BIG,
         )
 
     if FP8_MFMA:
