@@ -43,7 +43,7 @@ from .mega_moe_config import (
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
-from .mega_moe_stage2 import run_group_send
+from .mega_moe_stage2 import _G2_FUSED_GROUP_SEND, run_group_send
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
 from .quant import per_1x32_mx_quant
 from .weights import (
@@ -149,7 +149,21 @@ _GROUP_COMBINE_PATCH = (
 )
 
 
-def _row_stride_combine_module(row_nbytes, group_epr=0):
+# Owner-group size threshold per launch: at large M pre-summing k = 2 groups too removes their second link row;
+# at small M the extra partial traffic costs more than it saves. run_tokens is the per-rank launch size, which
+# every rank shares (stage 2 on the owner and the combine on the home must agree on the threshold).
+_GROUP_MIN_K2_ABOVE_TOKENS = 8192
+
+
+def _group_fused_min_k(run_tokens):
+    """(fused group-sum send, group min_k) for a launch of ``run_tokens`` tokens per rank. Small launches keep
+    the separate group_send launch at OWNER_GROUP_MIN_K (fusing measured slower there)."""
+    if _G2_FUSED_GROUP_SEND and int(run_tokens) > _GROUP_MIN_K2_ABOVE_TOKENS:
+        return True, 2
+    return False, int(OWNER_GROUP_MIN_K)
+
+
+def _row_stride_combine_module(row_nbytes, group_epr=0, min_k=OWNER_GROUP_MIN_K):
     """The intranode combine kernel module with its blockwise-FP8 receiver row stride set to ``row_nbytes``.
 
     Fused Stage2 stores each (token, top-k slot) row at a 128 B-aligned stride (full-line xGMI writes);
@@ -158,7 +172,7 @@ def _row_stride_combine_module(row_nbytes, group_epr=0):
     every other line in sync with upstream. Under skip_stage1 the stride is used only for the row base.
     ``group_epr`` (> 0, experts per rank; requires mask_topk_ids): the owner-group combine (_GROUP_COMBINE_PATCH).
     """
-    key = (row_nbytes, group_epr)
+    key = (row_nbytes, group_epr, int(min_k) if group_epr else 0)
     mod = _ROW_STRIDE_COMBINE_MODULES.get(key)
     if mod is not None:
         return mod
@@ -169,7 +183,7 @@ def _row_stride_combine_module(row_nbytes, group_epr=0):
 
     from .. import flydsl_dispatch_combine_intranode_kernel as base
 
-    tag = f"rs{row_nbytes}" + (f"g{group_epr}" if group_epr else "")
+    tag = f"rs{row_nbytes}" + (f"g{group_epr}mk{int(min_k)}" if group_epr else "")
     src = inspect.getsource(base)
     edits = [
         ("nbytes = hidden_dim + hidden_dim // 32\n", "nbytes = _ROW_NBYTES\n"),
@@ -191,7 +205,7 @@ def _row_stride_combine_module(row_nbytes, group_epr=0):
     mod.__file__ = fname
     mod._ROW_NBYTES = int(row_nbytes)
     mod._GROUP_EPR = int(group_epr)
-    mod._GROUP_MIN_K = int(OWNER_GROUP_MIN_K)
+    mod._GROUP_MIN_K = int(min_k)
     mod._i8_offset_to_accum = _i8_offset_to_accum
     sys.modules[name] = mod
     exec(compile(src, fname, "exec"), mod.__dict__)
@@ -1482,11 +1496,16 @@ class MegaMoEV2:
         self._g2_partial = None
         if int(k) <= OWNER_GROUP_MAX_TOPK and int(comb_cfg.world_size) > 1:
             fp8_inv = self._g2_invariants_by_quant["fp8_blockwise_1x32"]
-            self._g2_partial = torch.empty(
-                (int(comb_cfg.world_size) - 1) * int(fp8_inv["comb_inp_nbytes"]), dtype=torch.uint8, device=dev
+            # Tail: the fused group-sum send's per (group, 512-column chunk) arrival counters (zeroed once; every
+            # counter returns to zero when its chunk completes).
+            n_cnt = (int(comb_cfg.world_size) - 1) * int(fp8_inv["max_tok"]) * 16  # 16 chunk slots per row (>= 5120 / 512)
+            self._g2_partial = torch.zeros(
+                (int(comb_cfg.world_size) - 1) * int(fp8_inv["comb_inp_nbytes"]) + 4 * n_cnt,
+                dtype=torch.uint8, device=dev
             )
 
-    def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec, group=False):
+    def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec, group=False,
+                           group_min_k=OWNER_GROUP_MIN_K, group_fused=False):
         """Invoke one normal Stage2 variant through its shared ABI.
 
         ``group``: route the rows of k >= 2 owner groups to the partial buffer; returns whether the compiled
@@ -1533,6 +1552,8 @@ class MegaMoEV2:
             scatter_vec=scatter_vec,
             arg_partial=self._g2_partial.data_ptr() if group else 0,
             group_partial=bool(group),
+            group_min_k=int(group_min_k),
+            group_fused=bool(group_fused),
             **self._g2_invariants_by_quant[config.p2p_quant],
         )
 
@@ -1642,7 +1663,7 @@ class MegaMoEV2:
         """Non-pair FP8 Stage2 stores 128 B-aligned rows; the aligned-pair path keeps the packed stride."""
         return config.p2p_quant == "fp8_blockwise_1x32" and not config.stage2.aligned_pair
 
-    def _aligned_combine_fn(self, cur_tok, mask_topk_ids, group=False):
+    def _aligned_combine_fn(self, cur_tok, mask_topk_ids, group=False, min_k=OWNER_GROUP_MIN_K):
         cfg = self.comb_op.cfg
         mask_topk_ids = bool(mask_topk_ids or group)
         bn, wpb = _resolve_launch_geometry(
@@ -1654,11 +1675,11 @@ class MegaMoEV2:
             wpb = _ALIGNED_COMBINE_WARP_NUM
         _check_block_num_resident("combine", bn)
         c_dtype = self._g2_combine_placeholder.dtype
-        key = (c_dtype, bn, wpb, bool(mask_topk_ids), bool(group))
+        key = (c_dtype, bn, wpb, bool(mask_topk_ids), bool(group), int(min_k) if group else 0)
         fn = self._g2_aligned_comb_jit.get(key)
         if fn is None:
             mod = _row_stride_combine_module(
-                self._g2_aligned_row_nbytes, int(cfg.num_experts_per_rank) if group else 0
+                self._g2_aligned_row_nbytes, int(cfg.num_experts_per_rank) if group else 0, int(min_k)
             )
             fn = mod.make_combine_jit(
                 rank=cfg.rank, npes=cfg.world_size, experts_per_token=cfg.num_experts_per_token,
@@ -1688,7 +1709,7 @@ class MegaMoEV2:
             torch.cuda.current_stream(),
         )
 
-    def _combine_aligned_rows(self, combine_ids, run_tokens, group=False):
+    def _combine_aligned_rows(self, combine_ids, run_tokens, group=False, min_k=OWNER_GROUP_MIN_K):
         """combine_no_stage1 (no weights, blockwise FP8) reading the 128 B-aligned Stage2 row stride."""
         op = self.comb_op
         cur_tok = op._resolve_cur_tok(run_tokens, "combine_no_stage1()")
@@ -1696,7 +1717,7 @@ class MegaMoEV2:
         assert mask or not group
         if mask and (combine_ids.dtype != torch.int32 or not combine_ids.is_contiguous()):
             raise ValueError("combine_no_stage1 indices must be contiguous int32")
-        key, fn = self._aligned_combine_fn(cur_tok, mask, group)
+        key, fn = self._aligned_combine_fn(cur_tok, mask, group, min_k)
         placeholder = self._g2_combine_placeholder
         op._run_combine_kernel(
             self._g2_aligned_comb_compiled, key, fn, placeholder.data_ptr(),
@@ -1737,6 +1758,7 @@ class MegaMoEV2:
             combine and aligned and group_ids is not None and self._g2_partial is not None
             and group_ids.dtype == torch.int32 and group_ids.is_contiguous()
         )
+        fused, min_k = _group_fused_min_k(run_tokens)
         group = self._fused_stage2_call(
             self._g2_run,
             config,
@@ -1744,11 +1766,16 @@ class MegaMoEV2:
             runtime_pair_skip=bool(runtime_pair_skip),
             scatter_vec=int(scatter_vec),
             group=want_group,
+            group_min_k=min_k,
+            group_fused=fused,
         )
-        group = bool(want_group and group)
+        group, fused = bool(want_group and group[0]), bool(want_group and group[1])
         self._g2_active_block_m = stage2.block_m
         if not combine:
             return None
+        if group and fused:
+            # Stage 2 sent the group sums itself (fused group-sum send).
+            return self._combine_aligned_rows(group_ids, run_tokens, group=True, min_k=min_k)
         if group:
             op = self._s1_op
             inv = self._g2_invariants_by_quant[p2p_quant]
