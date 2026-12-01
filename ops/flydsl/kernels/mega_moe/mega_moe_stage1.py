@@ -246,6 +246,14 @@ def compile_mega_moe_stage1(
     PAIR_K = fixed_slot_dispatch and async_a_copy
     # GEMM1 quant epilogue columns per lane (SiluQuantEpilogue; FP4 output uses 2).
     EPI_EVEC = 8
+    # An expert's tail m-tile whose rows from TAIL_SHORT_ROWS on are padding runs a TAIL_SHORT_ROWS-row GEMM1
+    # tile (build_fused_gemm1 tail_short_rows) instead of the full sort_block_m rows.
+    TAIL_SHORT_ROWS = (
+        ((64, 96) if sort_block_m == 128 else (32,) if sort_block_m == 64 else ())
+        if indexed_payload and a_dtype == "fp8" and out_dtype == "fp8" and use_tile_resource
+        and not NARROW_FINAL_A
+        else ()
+    )
     dispatch_path = "fixedslot" if fixed_slot_dispatch else "compact"
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     # Activation is baked into the epilogue, so it (and its baked beta/linear_beta)
@@ -585,6 +593,7 @@ def compile_mega_moe_stage1(
             narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+            tail_short_rows=TAIL_SHORT_ROWS,
         )
 
         if tid == fx.Int32(0):
