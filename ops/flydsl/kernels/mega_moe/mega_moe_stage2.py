@@ -25,7 +25,7 @@ from ..tensor_shim import (
     ptr_buf_tensor,
 )
 
-from .dispatch import OWNER_GROUP_MAX_TOPK, OWNER_GROUP_MIN_K
+from .dispatch import OWNER_GROUP_MAX_TOPK, OWNER_GROUP_MIN_K, _wave_inclusive_scan_i32, _wave_reduce_max_i32
 from .gemm2 import (
     _DEFERRED_POINTS,
     _resolve_g2_knobs,
@@ -649,6 +649,8 @@ _G2_XCD_GM = 32
 # selected at runtime only when the padded m-block count is at most this many
 # per local expert (t4224 ~6/expert stays grouped; t16896 ~18 and t32768 ~33 do not).
 _G2_XCD_MAX_MBLOCKS_PER_EXPERT = 12
+# Walk only the m-blocks holding valid rows on the XCD walk (each expert's all-padding tail block is dropped).
+_G2_XCD_COMPACT = True
 # One deferred-scatter stash row: 64 lanes x 8 payload bytes, then 64 lanes x one dword (scale / row values).
 _STASH_ROW_BYTES = 768
 # Large-M (fused group send) round-major walk; see the persistent loop. Measured at t16896 / t32768: fraction-
@@ -732,6 +734,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     lds_weight_off = lds_packed_off + BM * 4
     lds_peer_off = lds_weight_off + BM * 4
     lds_bytes = lds_peer_off + npes * 8
+    # Small-M XCD walk padding compaction: compacted m-block index -> padded m-block index (i32 per entry).
+    xcd_cmap_entries = _G2_XCD_MAX_MBLOCKS_PER_EXPERT * experts
+    lds_cmap_off = -(-lds_bytes // 16) * 16
     if lds_bytes > 160 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
@@ -793,6 +798,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                    and xcd_sched and skew_cu > 0
                    and SBM % BM == 0 and experts >= 1)
     xw_epx = -(-experts // _G2_NUM_XCD)
+    # Padding compaction on the XCD walk: small launches only (the fused group send is selected above them and
+    # its kernels take the large-M walks, where the per-WG map build would be pure overhead).
+    xcd_compact = bool(xcd_sched and _G2_XCD_COMPACT and SBM % BM == 0 and not fused_gs)
+    if xcd_compact:
+        lds_bytes = lds_cmap_off + (xcd_cmap_entries + 1) * 4
+        if lds_bytes > 160 * 1024:
+            raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     if xw_walk:
         use_nt = _G2_XW_NT
 
@@ -812,12 +824,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"_rps{int(runtime_pair_skip)}_rtv3{int(runtime_pair_skip)}"
         f"_sv{scatter_vec}_tb2_rsm1"
         + (f"_xh{xcd_gm}t{xcd_max_mblocks}" if xcd_sched else "")
+        + ("c2" if xcd_compact else "")
         + ("_el1" if _epi_lean else "")
         + (f"_dfs{rows_per_pair}p{''.join(map(str, _DEFERRED_POINTS))}_dsr1pd2" if deferred else "")
         + (f"_grp1mk{group_min_k}" if group else "")
-        + ("_gsf1" if fused_gs else "")
+        + ("_gsf1sp1" if fused_gs else "")
         + ("_rmw1" if fused_gs and _G2_ROUND_MAJOR_WALK else "")
-        + (f"_xw{_G2_XW_GM}i{int(_G2_XW_INTERLEAVE)}nt{int(use_nt)}" if xw_walk else "")
+        + (f"_xw{_G2_XW_GM}i{int(_G2_XW_INTERLEAVE)}nt{int(use_nt)}pc1" if xw_walk else "")
     )
 
     if _row_nbytes != (N_OUT + N_OUT // 32 if p2p_quant_type == "fp8_blockwise_1x32" else N_OUT * 2):
@@ -946,9 +959,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                    * fx.Int32(64) + (mem_l & fx.Int32(63)))
             return valid.select(key, fx.Int32(-1))
 
-        def group_serve(region, lid, nb, members):
-            """Sum the (lid, nb) chunk of a complete group from the partial rows and send it (group_send's math)."""
-            from flydsl.expr.rocdl import cvt_pk_f32_fp8
+        def group_serve_load(region, lid, nb, members):
+            """Issue the loads of the (lid, nb) chunk's partial rows (members == 0: out-of-bounds, loads nothing)."""
             oob = fx.Int32(_comb_inp_nbytes)
             src = arg_partial + fx.Int64(region) * fx.Int64(_comb_inp_nbytes)
             src_pl = ptr_buf_tensor(src, fx.Int32, unit_elems=2, num_records_bytes=_comb_inp_nbytes, unit_stride=1)
@@ -965,6 +977,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 sc_off = m_j.select(rbj + fx.Int32(N_OUT) + nb * fx.Int32(16) + (lane >> fx.Int32(4)) * fx.Int32(4),
                                     oob)
                 scs.append(buf_copy_load(src_dw, sc_off // fx.Int32(4), fx.Int32, 1, cache_modifier=_SC0_SC1_CACHE))
+            return pls, scs
+
+        def group_serve_finish(region, lid, nb, members, pls, scs, ok):
+            """Sum the loaded partial rows and send the chunk (group_send's math); nothing is stored unless ok."""
+            from flydsl.expr.rocdl import cvt_pk_f32_fp8
+            oob = fx.Int32(_comb_inp_nbytes)
+            row0 = lid * fx.Int32(topk)
             byte_shift = ((lane >> fx.Int32(2)) & fx.Int32(3)) * fx.Int32(8)
             acc = [fx.Float32(0.0)] * 8
             for j in range_constexpr(topk):
@@ -987,8 +1006,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             for pe_k in range_constexpr(1, len(peer_sgprs)):
                 dst_base = (home == fx.Int32(pe_k)).select(peer_sgprs[pe_k], dst_base)
             dst_row = (row0 + s0) * fx.Int32(_row_nbytes)
-            store_peer_ev(dst_base, dst_row + nb * fx.Int32(512) + lane * fx.Int32(8), words, fx.Int32, 2)
-            leader = (lane & fx.Int32(3)) == fx.Int32(0)
+            store_peer_ev(dst_base, ok.select(dst_row + nb * fx.Int32(512) + lane * fx.Int32(8), oob), words,
+                          fx.Int32, 2)
+            leader = ok & ((lane & fx.Int32(3)) == fx.Int32(0))
             so = leader.select(dst_row + fx.Int32(N_OUT) + nb * fx.Int32(16) + lane // fx.Int32(4), oob)
             store_peer_ev(dst_base, so, e8m0.to(fx.Int8), fx.Int8, 1)
 
@@ -1012,15 +1032,37 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             if done:
                 comm_ops.atomic_add_agent(caddr, fx.Int32(0) - need)
             done_i = done.select(ks, fx.Int32(-1))
-            for i in range_constexpr(stash_rows):
-                k_i = fx.Int32(rocdl.readlane(T.i32, done_i, i))
-                if k_i >= fx.Int32(0):
-                    c_i = k_i.shrui(fx.Int32(6))
-                    nb_i = c_i & fx.Int32(15)
-                    rl_i = c_i.shrui(fx.Int32(4))
-                    lid_i = rl_i & fx.Int32(max_tok - 1)
-                    region_i = rl_i.shrui(fx.Int32(log2_max_tok))
-                    group_serve(region_i, lid_i, nb_i, k_i & fx.Int32(63))
+            # Serve the completed chunks software-pipelined: chunk i+1's partial-row loads are issued before
+            # chunk i's sum and peer stores, so a load wait never queues behind the previous chunk's peer stores
+            # (vmcnt retires in issue order) and the load latency overlaps the previous chunk's work.
+            dmask = fx.Int64(rocdl.ballot(T.i64, done))
+            n_done = fx.Int32(fx.Int64(fx.math.ctpop(dmask)))
+            below = (fx.Int64(1) << fx.Int64(lane)) - fx.Int64(1)
+            d_rank = fx.Int32(fx.Int64(fx.math.ctpop(dmask & below)))
+
+            def serve_slot(idx):
+                sel = done & (d_rank == idx)
+                mq = fx.Int64(rocdl.ballot(T.i64, sel))
+                ok = mq != fx.Int64(0)
+                lq = fx.Int32(fx.Int64(fx.math.cttz(mq))) & fx.Int32(63)
+                k_q = fx.Int32(rocdl.readlane(T.i32, done_i, lq))
+                k_q = ok.select(k_q, fx.Int32(0))
+                c_q = k_q.shrui(fx.Int32(6))
+                rl_q = c_q.shrui(fx.Int32(4))
+                return (rl_q.shrui(fx.Int32(log2_max_tok)), rl_q & fx.Int32(max_tok - 1), c_q & fx.Int32(15),
+                        k_q & fx.Int32(63), ok)
+
+            if n_done > fx.Int32(0):
+                r0, l0, nb0, m0, _ok0 = serve_slot(fx.Int32(0))
+                pls0, scs0 = group_serve_load(r0, l0, nb0, m0)
+                for i_iv, st in range(fx.Int32(0), n_done, fx.Int32(1), init=list(pls0) + list(scs0)):
+                    i_rt = fx.Int32(i_iv)
+                    rn, ln, nbn, mn, _okn = serve_slot(i_rt + fx.Int32(1))
+                    pls_n, scs_n = group_serve_load(rn, ln, nbn, mn)
+                    rocdl.sched_barrier(0)
+                    rc, lc, nbc, mc, okc = serve_slot(i_rt)
+                    group_serve_finish(rc, lc, nbc, mc, st[:topk], st[topk:], okc)
+                    _res = yield list(pls_n) + list(scs_n)
 
         def stash_read(row):
             """LDS reads of stash row ``row`` (runtime i32): its payload and scale / row-value dwords."""
@@ -1209,13 +1251,57 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 bx_s = fx.Int32(bx_i32)
                 chunk = bx_s % fx.Int32(xcd_chunks)
                 local = bx_s // fx.Int32(xcd_chunks)
+                xcd_total = total_m_blocks
+                if const_expr(xcd_compact):
+                    # Padding compaction: an expert's padding sits at its sorted tail, so its last m-block is all
+                    # padding iff that block's first row is padding. Wave 0 builds the LDS map from compacted
+                    # m-block index (valid blocks only, expert order) to padded m-block index.
+                    cm_r = SBM // BM
+                    cmap = _LdsTable(lds_base_i32, lds_cmap_off, T.i32, 4)
+                    cm_ete = ptr_buf_tensor(arg_expert_tile_end, fx.Int32)
+                    cm_last = fx.Int32(rocdl.readfirstlane(T.i32, cm_ete[fx.Int32(experts - 1)]))
+                    # Only the persistent workers (bx < cu_num) walk the XCD path; the other WGs skip the build.
+                    if bx_s < fx.Int32(cu_num):
+                        cm_carry = fx.Int32(0)
+                        for cc in range_constexpr(-(-experts // 64)):
+                            ce = fx.Int32(cc * 64) + lane
+                            ce_ok = ce < fx.Int32(experts)
+                            ce_s = ce_ok.select(ce, fx.Int32(experts - 1))
+                            ce_p = (ce_s > fx.Int32(0)).select(ce_s - fx.Int32(1), fx.Int32(0))
+                            c_end = cm_ete[ce_s] * fx.Int32(cm_r)
+                            c_beg = (ce_s > fx.Int32(0)).select(cm_ete[ce_p] * fx.Int32(cm_r), fx.Int32(0))
+                            c_mr = c_end - c_beg
+                            c_m = (ce_ok & (c_mr > fx.Int32(0))).select(c_mr, fx.Int32(0))
+                            c_row = (c_m > fx.Int32(0)).select((c_end - fx.Int32(1)) * fx.Int32(BM), fx.Int32(0))
+                            c_sb = c_row // fx.Int32(SBM)
+                            c_pv = stids_buf[trb_buf[c_sb] + (c_row - c_sb * fx.Int32(SBM))]
+                            c_t = c_pv & fx.Int32(0x00FFFFFF)
+                            c_pad = (c_t >= fx.Int32(min(_recv_cap, npes << log2_max_tok))) & (c_m > fx.Int32(0))
+                            c_v = c_pad.select(c_m - fx.Int32(1), c_m)
+                            c_incl = _wave_inclusive_scan_i32(c_v, lane)
+                            c_excl = cm_carry + c_incl - c_v
+                            c_maxv = fx.Int32(rocdl.readfirstlane(T.i32, _wave_reduce_max_i32(c_v, lane)))
+                            if wave == fx.Int32(0):
+                                for ck in range(fx.Int32(0), c_maxv, fx.Int32(1)):
+                                    c_idx = c_excl + fx.Int32(ck)
+                                    if (fx.Int32(ck) < c_v) & (c_idx < fx.Int32(xcd_cmap_entries)):
+                                        fx.ptr_store(c_beg + fx.Int32(ck), cmap + c_idx)
+                            cm_carry = cm_carry + fx.Int32(rocdl.readlane(T.i32, c_incl, 63))
+                        cm_ok = (cm_last * fx.Int32(cm_r) == total_m_blocks) & (
+                            cm_carry <= fx.Int32(xcd_cmap_entries))
+                        if tx_i32 == fx.Int32(0):
+                            fx.ptr_store(cm_ok.select(cm_carry, fx.Int32(-1)), cmap + fx.Int32(xcd_cmap_entries))
+                    fx.barrier()
+                    cm_v = fx.Int32(rocdl.readfirstlane(T.i32, cmap[fx.Int32(xcd_cmap_entries)]))
+                    cm_on = cm_v >= fx.Int32(0)
+                    xcd_total = cm_on.select(cm_v, total_m_blocks)
                 m_per_chunk = (
-                    total_m_blocks + fx.Int32(xcd_chunks - 1)
+                    xcd_total + fx.Int32(xcd_chunks - 1)
                 ) // fx.Int32(xcd_chunks)
                 m_lo_raw = chunk * m_per_chunk
-                m_lo = (m_lo_raw < total_m_blocks).select(m_lo_raw, total_m_blocks)
+                m_lo = (m_lo_raw < xcd_total).select(m_lo_raw, xcd_total)
                 m_hi_raw = m_lo + m_per_chunk
-                m_hi = (m_hi_raw < total_m_blocks).select(m_hi_raw, total_m_blocks)
+                m_hi = (m_hi_raw < xcd_total).select(m_hi_raw, xcd_total)
                 chunk_units = (m_hi - m_lo) * num_n_blocks
                 group_units = fx.Int32(xcd_gm) * num_n_blocks
                 u_rem = chunk_units - local
@@ -1271,6 +1357,16 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     beg_j = (e_s > fx.Int32(0)).select(beg_raw, fx.Int32(0))
                     m_raw = end_j - beg_j
                     m_j = (e_ok & (m_raw > fx.Int32(0))).select(m_raw, fx.Int32(0))
+                    # Padding compaction: an expert's padding sits at its sorted tail, so its last m-block is
+                    # all padding iff that block's first row is padding; such a block is not walked.
+                    lb_row = (end_j - fx.Int32(1)) * fx.Int32(BM)
+                    lb_row = (m_j > fx.Int32(0)).select(lb_row, fx.Int32(0))
+                    lb_trb = fx.Int32(rocdl.readfirstlane(T.i32, trb_buf[lb_row // fx.Int32(SBM)]))
+                    lb_p = fx.Int32(rocdl.readfirstlane(
+                        T.i32, stids_buf[lb_trb + (lb_row - (lb_row // fx.Int32(SBM)) * fx.Int32(SBM))]))
+                    lb_t = lb_p & fx.Int32(0x00FFFFFF)
+                    lb_pad = (lb_t >= fx.Int32(min(_recv_cap, npes << log2_max_tok))) & (m_j > fx.Int32(0))
+                    m_j = lb_pad.select(m_j - fx.Int32(1), m_j)
                     xw_starts.append(beg_j)
                     xw_ms.append(m_j)
                     xw_ps.append(xw_p)
@@ -1304,6 +1400,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     ge = (ge > fx.Int32(0)).select(ge, fx.Int32(1))
                     x_n = r // ge
                     x_m = m0 + (r - x_n * ge)
+                    if const_expr(xcd_compact):
+                        x_ok = use_xcd & cm_on & (x_m < xcd_total)
+                        x_mm = fx.Int32(rocdl.readfirstlane(T.i32, cmap[x_ok.select(x_m, fx.Int32(0))]))
+                        x_m = cm_on.select(x_ok.select(x_mm, total_m_blocks), x_m)
                     m_block = use_xcd.select(x_m, m_block)
                     n_block_u = use_xcd.select(x_n, n_block)
                 if const_expr(xw_walk):
