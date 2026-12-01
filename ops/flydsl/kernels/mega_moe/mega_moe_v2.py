@@ -26,7 +26,7 @@ from ..flydsl_dispatch_combine_intranode_op import (
     group_major_capacity,
 )
 from ..tensor_shim import _preload_compiled, torch_stream
-from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
+from .dispatch import DISPATCH_TABLE_SIZE, OWNER_GROUP_MAX_TOPK, OWNER_GROUP_MIN_K, DispatchSlot
 from .mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
     INDEXED_PAYLOAD_MIN_MTPR,
@@ -42,6 +42,7 @@ from .mega_moe_config import (
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
+from .mega_moe_stage2 import run_group_send
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
 from .quant import per_1x32_mx_quant
 from .weights import (
@@ -56,15 +57,92 @@ __all__ = ["MegaMoEV2"]
 _ROW_STRIDE_COMBINE_MODULES = {}
 
 
-def _row_stride_combine_module(row_nbytes):
+def _i8_offset_to_accum(i32_val):
+    """Four offset-int8 bytes (u8 = q + 128, the owner-group pre-sum transport) as 4 f32 values q."""
+    i32_val = fx.Int32(i32_val)
+    vals = [
+        fx.Int32(i32_val.shrui(fx.Int32(8 * b)) & fx.Int32(0xFF)).to(fx.Float32) - fx.Float32(128.0)
+        for b in range(4)
+    ]
+    return fx.Vector.from_elements(vals, fx.Float32)
+
+
+# Owner-group combine (dispatch.OWNER_GROUP_MAX_TOPK): the top-k ids (tok_map) give each slot's owner rank;
+# for an owner (other than this rank) holding at least OWNER_GROUP_MIN_K of the token's slots, the first such
+# slot carries that group's offset-int8 sum instead of an FP8 row and the group's other slots are skipped.
+_GROUP_COMBINE_PATCH = (
+    (
+        "\n            expert_vlds = []\n",
+        "\n            expert_vlds = []\n            _g_owners = []\n            _g_int8 = []\n            _g_lead = []\n            _g_valid = []\n",
+    ),
+    (
+        """                        expert_vlds.append(topk_id >= 0)
+                    else:
+                        expert_vlds.append(fx.Boolean(1))
+""",
+        """                        _g_valid.append(topk_id >= 0)
+                        expert_vlds.append(fx.Boolean(1))
+                        _g_owners.append((topk_id >= 0).select(topk_id // fx.Int32(_GROUP_EPR), fx.Int32(-1)))
+                    else:
+                        expert_vlds.append(fx.Boolean(1))
+                for _gj in range_constexpr(experts_per_token):
+                    _lower = _g_owners[_gj] < fx.Int32(-1)
+                    _n_same = fx.Int32(1)
+                    for _gi in range_constexpr(experts_per_token):
+                        if const_expr(_gi != _gj):
+                            _same = _g_owners[_gi] == _g_owners[_gj]
+                            _n_same = _same.select(_n_same + fx.Int32(1), _n_same)
+                            if const_expr(_gi < _gj):
+                                _lower = _lower | _same
+                    # Groups owned by this (home) rank are not pre-summed (their rows never cross a link).
+                    _grp = (_g_valid[_gj] & (_n_same >= fx.Int32(_GROUP_MIN_K))
+                            & (_g_owners[_gj] != fx.Int32(rank)))
+                    _lead = _g_valid[_gj] & ((~_grp) | (~_lower))
+                    _g_lead.append(_lead)
+                    # Skipped slots decode as int8 (always finite) with a zero scale: they add exactly 0.
+                    _g_int8.append(_grp | (~_lead))
+""",
+    ),
+    (
+        """                expert_vlds=expert_vlds,
+                tok_id=tok_id,
+""",
+        """                expert_vlds=expert_vlds,
+                tok_id=tok_id,
+                _g_int8=_g_int8,
+                _g_lead=_g_lead,
+""",
+    ),
+    (
+        """                                + _to_accum(vals[u][k_slot]) * scales[u][k_slot]
+""",
+        """                                + _g_int8[k_slot].select(
+                                    _i8_offset_to_accum(vals[u][k_slot]), _to_accum(vals[u][k_slot])
+                                ) * scales[u][k_slot]
+""",
+    ),
+    (
+        """                            scales[u].append((sc_i32 << 23).bitcast(fx.Float32))
+""",
+        """                            scales[u].append(
+                                _g_lead[k_slot].select((sc_i32 << 23).bitcast(fx.Float32), fx.Float32(0.0))
+                            )
+""",
+    ),
+)
+
+
+def _row_stride_combine_module(row_nbytes, group_epr=0):
     """The intranode combine kernel module with its blockwise-FP8 receiver row stride set to ``row_nbytes``.
 
     Fused Stage2 stores each (token, top-k slot) row at a 128 B-aligned stride (full-line xGMI writes);
     the stock combine reads the packed ``hidden + hidden // 32`` stride. Only that one constant differs, so
     the module is rebuilt from its own source with that line replaced (and the kernel renamed), keeping
     every other line in sync with upstream. Under skip_stage1 the stride is used only for the row base.
+    ``group_epr`` (> 0, experts per rank; requires mask_topk_ids): the owner-group combine (_GROUP_COMBINE_PATCH).
     """
-    mod = _ROW_STRIDE_COMBINE_MODULES.get(row_nbytes)
+    key = (row_nbytes, group_epr)
+    mod = _ROW_STRIDE_COMBINE_MODULES.get(key)
     if mod is not None:
         return mod
     import inspect
@@ -74,26 +152,33 @@ def _row_stride_combine_module(row_nbytes):
 
     from .. import flydsl_dispatch_combine_intranode_kernel as base
 
+    tag = f"rs{row_nbytes}" + (f"g{group_epr}" if group_epr else "")
     src = inspect.getsource(base)
-    for old, new in (
+    edits = [
         ("nbytes = hidden_dim + hidden_dim // 32\n", "nbytes = _ROW_NBYTES\n"),
-        ("def ep_combine_intranode(", f"def ep_combine_intranode_rs{row_nbytes}("),
-        ("return ep_combine_intranode\n", f"return ep_combine_intranode_rs{row_nbytes}\n"),
-    ):
+        ("def ep_combine_intranode(", f"def ep_combine_intranode_{tag}("),
+        ("return ep_combine_intranode\n", f"return ep_combine_intranode_{tag}\n"),
+    ]
+    if group_epr:
+        edits += list(_GROUP_COMBINE_PATCH)
+    for old, new in edits:
         if src.count(old) != 1:
             raise RuntimeError(f"combine kernel source changed: {old!r} found {src.count(old)} times")
         src = src.replace(old, new)
-    name = f"{base.__name__}_rs{row_nbytes}"
-    fname = f"{base.__file__}<rs{row_nbytes}>"
+    name = f"{base.__name__}_{tag}"
+    fname = f"{base.__file__}<{tag}>"
     # FlyDSL's AST rewriter reads kernel source through inspect/linecache.
     linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)
     mod = types.ModuleType(name)
     mod.__package__ = base.__package__
     mod.__file__ = fname
     mod._ROW_NBYTES = int(row_nbytes)
+    mod._GROUP_EPR = int(group_epr)
+    mod._GROUP_MIN_K = int(OWNER_GROUP_MIN_K)
+    mod._i8_offset_to_accum = _i8_offset_to_accum
     sys.modules[name] = mod
     exec(compile(src, fname, "exec"), mod.__dict__)
-    _ROW_STRIDE_COMBINE_MODULES[row_nbytes] = mod
+    _ROW_STRIDE_COMBINE_MODULES[key] = mod
     return mod
 
 
@@ -1150,18 +1235,19 @@ class MegaMoEV2:
             prepared=prepared,
         )
         combine_ids = topk_ids if mask_invalid_slots else None
-        return self._run_stage2(run_tokens, stream, slice_output, config, combine_ids)
+        return self._run_stage2(run_tokens, stream, slice_output, config, combine_ids, group_ids=topk_ids)
 
     def _run_stage2(
-        self, run_tokens, stream, slice_output, config: MegaMoEConfig, combine_ids=None
+        self, run_tokens, stream, slice_output, config: MegaMoEConfig, combine_ids=None, group_ids=None
     ):
-        """``combine_ids``: the top-k ids, when combine must skip their -1 slots."""
+        """``combine_ids``: the top-k ids, when combine must skip their -1 slots.
+        ``group_ids``: the top-k ids, enabling the owner-group pre-sum where the Stage2 variant supports it."""
         if config.stage2.aligned_pair:
             return self._run_aligned_pair_stage2(
                 run_tokens, config, stream, slice_output, combine_ids
             )
         ret = self._run_fused_stage2(
-            run_tokens, config, stream, combine_ids=combine_ids
+            run_tokens, config, stream, combine_ids=combine_ids, group_ids=group_ids
         )
         return self._stage2_output(ret, run_tokens, slice_output)
 
@@ -1367,13 +1453,24 @@ class MegaMoEV2:
         self._g2_combine_placeholder = torch.empty(
             1, comb_cfg.hidden_dim, dtype=comb_cfg.combine_dtype, device=dev
         )
+        # Owner-group pre-sum (dispatch.OWNER_GROUP_MAX_TOPK): one owner-local partial region per remote home
+        # rank, laid out like that home's FP8 combine input, for the rows of pre-summed (token, owner) groups.
+        self._g2_partial = None
+        if int(k) <= OWNER_GROUP_MAX_TOPK and int(comb_cfg.world_size) > 1:
+            fp8_inv = self._g2_invariants_by_quant["fp8_blockwise_1x32"]
+            self._g2_partial = torch.empty(
+                (int(comb_cfg.world_size) - 1) * int(fp8_inv["comb_inp_nbytes"]), dtype=torch.uint8, device=dev
+            )
 
-    def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec):
-        """Invoke one normal Stage2 variant through its shared ABI."""
+    def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec, group=False):
+        """Invoke one normal Stage2 variant through its shared ABI.
+
+        ``group``: route the rows of k >= 2 owner groups to the partial buffer; returns whether the compiled
+        variant does (only the deferred-scatter variant supports it)."""
         op = self._s1_op
         workspace = self._s1_dispatch_workspace
         stage2 = config.stage2
-        launcher(
+        return launcher(
             fx.Int64(self._s1_out.view(-1).data_ptr()),
             fx.Int64(self._s1_osd.data_ptr()),
             fx.Int64(self.w2.data_ptr()),
@@ -1410,6 +1507,8 @@ class MegaMoEV2:
             g2_bf16_lds=stage2.bf16_lds,
             runtime_pair_skip=runtime_pair_skip,
             scatter_vec=scatter_vec,
+            arg_partial=self._g2_partial.data_ptr() if group else 0,
+            group_partial=bool(group),
             **self._g2_invariants_by_quant[config.p2p_quant],
         )
 
@@ -1519,18 +1618,21 @@ class MegaMoEV2:
         """Non-pair FP8 Stage2 stores 128 B-aligned rows; the aligned-pair path keeps the packed stride."""
         return config.p2p_quant == "fp8_blockwise_1x32" and not config.stage2.aligned_pair
 
-    def _aligned_combine_fn(self, cur_tok, mask_topk_ids):
+    def _aligned_combine_fn(self, cur_tok, mask_topk_ids, group=False):
         cfg = self.comb_op.cfg
+        mask_topk_ids = bool(mask_topk_ids or group)
         bn, wpb = _resolve_launch_geometry(
             "combine", cfg.combine_block_num, cfg.combine_warp_num_per_block, cfg.tuning_table,
             cur_tok, _DEFAULT_COMBINE_BLOCK_NUM, _DEFAULT_COMBINE_WARP_NUM,
         )
         _check_block_num_resident("combine", bn)
         c_dtype = self._g2_combine_placeholder.dtype
-        key = (c_dtype, bn, wpb, bool(mask_topk_ids))
+        key = (c_dtype, bn, wpb, bool(mask_topk_ids), bool(group))
         fn = self._g2_aligned_comb_jit.get(key)
         if fn is None:
-            mod = _row_stride_combine_module(self._g2_aligned_row_nbytes)
+            mod = _row_stride_combine_module(
+                self._g2_aligned_row_nbytes, int(cfg.num_experts_per_rank) if group else 0
+            )
             fn = mod.make_combine_jit(
                 rank=cfg.rank, npes=cfg.world_size, experts_per_token=cfg.num_experts_per_token,
                 hidden_dim=cfg.hidden_dim, max_tok_per_rank=cfg.max_num_inp_token_per_rank,
@@ -1559,14 +1661,15 @@ class MegaMoEV2:
             torch.cuda.current_stream(),
         )
 
-    def _combine_aligned_rows(self, combine_ids, run_tokens):
+    def _combine_aligned_rows(self, combine_ids, run_tokens, group=False):
         """combine_no_stage1 (no weights, blockwise FP8) reading the 128 B-aligned Stage2 row stride."""
         op = self.comb_op
         cur_tok = op._resolve_cur_tok(run_tokens, "combine_no_stage1()")
         mask = combine_ids is not None
+        assert mask or not group
         if mask and (combine_ids.dtype != torch.int32 or not combine_ids.is_contiguous()):
             raise ValueError("combine_no_stage1 indices must be contiguous int32")
-        key, fn = self._aligned_combine_fn(cur_tok, mask)
+        key, fn = self._aligned_combine_fn(cur_tok, mask, group)
         placeholder = self._g2_combine_placeholder
         op._run_combine_kernel(
             self._g2_aligned_comb_compiled, key, fn, placeholder.data_ptr(),
@@ -1594,6 +1697,7 @@ class MegaMoEV2:
         combine: bool = True,
         scatter_vec: int = 8,
         combine_ids=None,
+        group_ids=None,
     ):
         comb_op = self.comb_op
         if stream is None:
@@ -1601,17 +1705,36 @@ class MegaMoEV2:
         s_fx = fx.Stream(stream.cuda_stream)
         stage2 = config.stage2
         p2p_quant = config.p2p_quant
-        self._fused_stage2_call(
+        aligned = self._uses_aligned_combine(config) and not runtime_pair_skip
+        want_group = bool(
+            combine and aligned and group_ids is not None and self._g2_partial is not None
+            and group_ids.dtype == torch.int32 and group_ids.is_contiguous()
+        )
+        group = self._fused_stage2_call(
             self._g2_run,
             config,
             s_fx,
             runtime_pair_skip=bool(runtime_pair_skip),
             scatter_vec=int(scatter_vec),
+            group=want_group,
         )
+        group = bool(want_group and group)
         self._g2_active_block_m = stage2.block_m
         if not combine:
             return None
-        if self._uses_aligned_combine(config) and not runtime_pair_skip:
+        if group:
+            op = self._s1_op
+            inv = self._g2_invariants_by_quant[p2p_quant]
+            run_group_send(
+                op.srcmap_em.data_ptr(), op.tile_row_base.data_ptr(), op.num_valid.data_ptr(),
+                self._g2_partial.data_ptr(), comb_op._fx_p2p_comb_inp, s_fx,
+                model_dim=int(inv["model_dim"]), topk=int(inv["topk"]), npes=int(inv["npes"]), rank=int(inv["rank"]),
+                max_tok=int(inv["max_tok"]), recv_cap=int(inv["recv_cap"]),
+                comb_inp_nbytes=int(inv["comb_inp_nbytes"]), row_nbytes=int(self._g2_aligned_row_nbytes),
+                SBM=int(config.stage1.sort_block_m),
+            )
+            return self._combine_aligned_rows(group_ids, run_tokens, group=True)
+        if aligned:
             return self._combine_aligned_rows(combine_ids, run_tokens)
         return comb_op.combine_no_stage1(
             self._g2_combine_placeholder, None, combine_ids, cur_tok=run_tokens,

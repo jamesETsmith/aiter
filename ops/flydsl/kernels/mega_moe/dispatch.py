@@ -139,6 +139,30 @@ def _increment_i32(buffer, index):
     buffer[index] = buffer[index] + fx.Int32(1)
 
 
+# Owner-group srcmap encoding (topk <= OWNER_GROUP_MAX_TOPK): the srcmap word's top byte carries the route's
+# top-k slot in bits 0..2 and, in bits 3..7, the token's OTHER slots routed to the same destination rank
+# (slot bits above the route's own slot shifted down by one). Stage 2 sums such a group's rows on the owner
+# and sends one row per (token, owner) group; only Stage 2 decodes the top byte (GEMM1 reads the low 24 bits).
+OWNER_GROUP_MAX_TOPK = 6
+# Only groups of at least this many rows are pre-summed; smaller groups keep one FP8 row per route (Stage 2
+# overlaps their stores with its GEMM, while the group-sum send does not overlap anything).
+OWNER_GROUP_MIN_K = 3
+
+
+def _route_slot_byte(idx_buffer, source_token, route_slot, destination, fz_k, fz_epr, fz_total_experts):
+    """Top srcmap byte of one route: ``route_slot | others << 3`` (see OWNER_GROUP_MAX_TOPK)."""
+    if const_expr(fz_k > OWNER_GROUP_MAX_TOPK):
+        return route_slot
+    others = fx.Int32(0)
+    for j in range_constexpr(fz_k):
+        peer = idx_buffer[source_token * fx.Int32(fz_k) + fx.Int32(j)]
+        same = ((peer >= fx.Int32(0)) & (peer < fx.Int32(fz_total_experts))
+                & (peer // fx.Int32(fz_epr) == destination) & (route_slot != fx.Int32(j)))
+        bit = (fx.Int32(j) < route_slot).select(fx.Int32(1 << j), fx.Int32((1 << j) >> 1))
+        others = same.select(others | bit, others)
+    return route_slot | (others << fx.Int32(3))
+
+
 @flyc.jit
 def _classify_fanout_wave_route(
     expert,
@@ -526,7 +550,10 @@ def emit_direct_fixed_slot_payload(
             if lane == fx.Int32(0):
                 weight = weight_buffer[wk]
                 weight_bits = fx.Float32(weight).bitcast(fx.Int32)
-                source_encoding = (fx.Int32(fz_rank * fz_mtpr) + source_token) | (topk_slot << fx.Int32(24))
+                slot_byte = _route_slot_byte(
+                    idx_buffer, source_token, topk_slot, destination, fz_k, fz_epr, fz_total_experts
+                )
+                source_encoding = (fx.Int32(fz_rank * fz_mtpr) + source_token) | (slot_byte << fx.Int32(24))
                 remote_weights = weight_table[destination]
                 remote_srcmap = srcmap_table[destination]
                 ptr_buf_tensor(remote_weights, fx.Int32)[payload_row] = weight_bits
@@ -1738,7 +1765,11 @@ def emit_dispatch_payload(
             def _copy_route_header(route_index, route_row):
                 weight = weight_buffer[route_index]
                 route_slot = route_index % fx.Int32(fz_k)
-                source_encoding = source_key | (route_slot << fx.Int32(24))
+                slot_byte = _route_slot_byte(
+                    idx_buffer, route_index // fx.Int32(fz_k), route_slot, destination,
+                    fz_k, fz_epr, fz_total_experts,
+                )
+                source_encoding = source_key | (slot_byte << fx.Int32(24))
                 weight_bits = fx.Float32(weight).bitcast(fx.Int32)
                 if const_expr(hoist_remote_resources):
                     remote_weight_buffer[route_row] = weight_bits

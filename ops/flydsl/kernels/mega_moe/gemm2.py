@@ -31,7 +31,7 @@ from .gemm_util import wait_lds_barrier
 
 # Pingpong deferred_issue points, as weights of a pair's rows: (even step after its A LDS reads, even step after its
 # MFMA cluster, odd step after its A copies, odd step after its MFMA cluster).
-_DEFERRED_POINTS = (1, 0, 1, 0)
+_DEFERRED_POINTS = (1, 1, 1, 1)
 
 
 def _deferred_point_rows(rows_per_pair):
