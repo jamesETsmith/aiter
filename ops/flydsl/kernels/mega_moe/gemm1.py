@@ -551,9 +551,10 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             model_dim=model_dim, sort_block_m=sort_block_m, tile_n=tile_n, n_tiles=n_tiles, k_iters=k_iters,
             num_acc_n=num_acc_n, a_k_step_bytes=a_k_step_bytes, total_threads=total_threads, swizzle_a=swizzle_a,
             async_a_copy=async_a_copy, a_async_lds=a_async_lds, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
-            pair_k=pair_k, narrow_final_a=narrow_final_a, tile_zero=tile_zero, source_rows=source_rows, ok=(
+            pair_k=pair_k, narrow_final_a=narrow_final_a, tile_zero=tile_zero, source_rows=source_rows,
+            ascale_packed=ascale_packed, ok=(
                 not short_rows and not fold_rows and indexed_input and row_map is None and plan_lookup is None
-                and lookahead == 0 and not indirect_input and a_dtype == "fp8" and not ascale_packed
+                and lookahead == 0 and not indirect_input and a_dtype == "fp8"
                 and use_tile_resource and out_tensor is not None and out_dtype == "fp8" and evec == 8
                 and not epi_lean))
     if const_expr(not short_rows):
@@ -614,7 +615,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
 def _build_tail_runner(tiers, do_full_tile, decode, sched, n_wave_base, make_epilogue, *, x_tensor, sx_rsrc,
     trb_rsrc, tib_rsrc, row_map_rsrc, a_s2r, b_loader, b_scale, a_buf, a_scale_lds, a_lds_i32, model_dim,
     sort_block_m, tile_n, n_tiles, k_iters, num_acc_n, a_k_step_bytes, total_threads, swizzle_a, async_a_copy,
-    a_async_lds, pipe_weights, mfma_amajor, pair_k, narrow_final_a, tile_zero, source_rows, ok):
+    a_async_lds, pipe_weights, mfma_amajor, pair_k, narrow_final_a, tile_zero, source_rows, ok, ascale_packed=False):
     """Tile runner for indexed-input GEMM1 that shrinks an expert's tail m-tile to the smallest row tier.
 
     ``tiers`` are ascending row counts below sort_block_m (multiples of 16 with an even m_repeat). A tile whose
@@ -637,7 +638,7 @@ def _build_tail_runner(tiers, do_full_tile, decode, sched, n_wave_base, make_epi
             total_threads=total_threads, swizzle=swizzle_a, x_tensor=x_tensor, async_copy=async_a_copy,
             async_lds=a_async_lds, indexed_input=True, row_map_rsrc=row_map_rsrc, source_rows=source_rows)
         a_scale_t = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=rep, model_dim=model_dim, sort_block_m=rows,
-            total_threads=total_threads, indexed_input=True, row_map_rsrc=row_map_rsrc)
+            total_threads=total_threads, indexed_input=True, row_map_rsrc=row_map_rsrc, packed=ascale_packed)
         # fmt: on
         mfma_t = MfmaScaleGU(m_repeat=rep, num_acc_n=num_acc_n)
         epi_t = make_epilogue(rep, rows, True)

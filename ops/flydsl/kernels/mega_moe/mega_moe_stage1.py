@@ -242,8 +242,17 @@ def compile_mega_moe_stage1(
     )
 
     # Paired GEMM1 K loop for fixed-slot tiles with LDS-DMA A copies; compact
-    # prefill is slower with it (its 8-wave tiles already hide the latency).
+    # prefill is slower with it (at the VGPR cap the paired body spills in the
+    # K loop: +10% forward at t16896 even with the async A copies below).
     PAIR_K = fixed_slot_dispatch and async_a_copy
+    # Compact prefill: issue the A copies as async LDS DMA so the compiler does not
+    # make each K step's A ds_reads wait (vmcnt) for the copy just issued into the
+    # other buffer; do_tile's prologue / closing waits already retire the copies.
+    # The A DMA must stay the first VMEM issue of each K step for those waits.
+    A_ASYNC_LDS = compact_dispatch and async_a_copy and pipe_weights
+    # Same gate: stage the A E8M0 scales in the per-lane packed LDS layout so each
+    # K step reads one dword per 32-row group instead of 4 ds_read_u8 + shifts.
+    ASCALE_PACKED = A_ASYNC_LDS
     # GEMM1 quant epilogue columns per lane (SiluQuantEpilogue; FP4 output uses 2).
     EPI_EVEC = 8
     # An expert's tail m-tile whose rows from TAIL_SHORT_ROWS on are padding runs a TAIL_SHORT_ROWS-row GEMM1
@@ -332,6 +341,8 @@ def compile_mega_moe_stage1(
         f"_ev{EPI_EVEC}b"
         f"{'_fc' if compact_dispatch else ''}"
         f"{'_kp2' if PAIR_K else ''}"
+        f"{'_al1' if A_ASYNC_LDS else ''}"
+        f"{'_asp1' if ASCALE_PACKED else ''}"
         f"{'_ac32' if NARROW_FINAL_A else ''}"
         f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
         f"{f'_xw{XCD_WINDOW_M}' if XCD_WINDOW else ''}"
@@ -584,7 +595,8 @@ def compile_mega_moe_stage1(
             n_tiles=N_TILES, expert_offset=fz_rank * fz_epr, b_cache_modifier=b_cache_modifier,
             swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
             async_a_copy=async_a_copy, use_tile_resource=use_tile_resource,
-            pair_k=PAIR_K, evec=EPI_EVEC,
+            pair_k=PAIR_K, evec=EPI_EVEC, a_async_lds=A_ASYNC_LDS,
+            ascale_packed=ASCALE_PACKED,
             indirect_input=compact_dispatch and not indexed_payload,
             indexed_input=indexed_payload,
             row_map_rsrc=srcmap_rsrc,
