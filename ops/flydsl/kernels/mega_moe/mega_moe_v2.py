@@ -773,6 +773,12 @@ class MegaMoEV2:
             "expert_tile_end": torch.empty(self.epr, dtype=torch.int32, device=self.dev),
             "max_expert_tiles": torch.zeros(1, dtype=torch.int32, device=self.dev),
             "payload_chunk_done": torch.zeros(total_segments, dtype=torch.int32, device=self.dev),
+            # One claim/done word per (destination, source token); stamped
+            # with the monotonically increasing payload epoch, so zeroing it
+            # once here is enough.
+            "dispatch_pair_state": torch.zeros(
+                self.world_size * self.mtpr, dtype=torch.int32, device=self.dev
+            ),
             "payload_blocks_per_destination": torch.zeros(self.world_size, dtype=torch.int32, device=self.dev),
             "payload_chunks_per_destination": torch.zeros(self.world_size, dtype=torch.int32, device=self.dev),
             # Count/fill phase counters are keyed by the same (prepare, quant)
@@ -880,6 +886,7 @@ class MegaMoEV2:
             DispatchSlot.P2P_LAUNCH_READY: "p2p_launch_ready",
             DispatchSlot.MAX_EXPERT_TILES: "max_expert_tiles",
             DispatchSlot.PAYLOAD_CHUNK_DONE: "payload_chunk_done",
+            DispatchSlot.PAIR_STATE: "dispatch_pair_state",
             DispatchSlot.TILE_READY: "tile_ready",
             DispatchSlot.P2P_TILE_READY: "p2p_tile_ready",
             DispatchSlot.TILE_EXPECTED: "tile_expected",
