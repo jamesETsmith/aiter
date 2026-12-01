@@ -300,6 +300,8 @@ def compile_mega_moe_stage1(
         f"{'_xae' if compact_dispatch else ''}"
         # _tzf1: tile_zero GEMM1 tail and one per-tile system acquire (thread 0).
         "_tzf1"
+        # _al1: async-LDS A copies + packed A scales in the GEMM1 K-loop.
+        "_al1"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -558,6 +560,9 @@ def compile_mega_moe_stage1(
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
             tile_zero=True,
+            # A K-step copies as async LDS DMA (the step's A ds_reads no longer wait on the copy into the other
+            # buffer) and A scales pre-packed in LDS (4 ds_read_b32 per K-step instead of a ds_read_u8/v_perm chain).
+            a_async_lds=True, ascale_packed=True,
         )
 
         if tid == fx.Int32(0):

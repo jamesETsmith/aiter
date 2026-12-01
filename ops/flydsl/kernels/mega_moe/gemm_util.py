@@ -472,8 +472,8 @@ class AScaleLoader:
         packed=False,
     ):
         # packed: LDS dword (s * n_groups + g) * 64 + lane is that lane's load_step word of group g at K-step s.
+        # indexed_input stages through the same copy_group (tile-local lin), so it packs identically.
         self._packed = packed
-        assert not (packed and indexed_input)
         self._rsrc = scale_rsrc
         self._n_scale = model_dim // 32
         self._lane = fx.thread_idx.x % 64
