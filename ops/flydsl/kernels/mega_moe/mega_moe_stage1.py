@@ -276,6 +276,15 @@ def compile_mega_moe_stage1(
         512 if compact_dispatch and int(experts_per_rank) in (96, 97)
         and model_dim == 5120 and inter_dim == 2304 else 0
     )
+    # Same profile at large M with non-skewed routing: per-XCD work heads
+    # replace the ready-tile queue.  Each XCD claims windows of XCD_WINDOW_M
+    # m-tiles (cyclic across XCDs, w = q*8 + xcd) and walks a window n-outer /
+    # m-inner, so the 32 CUs of one XCD share each W13 n-panel in their L2.
+    # Idle XCDs steal from the following heads.  Measured -1.3% (16K) /
+    # -2% (32K) forward; window 4 ties, 16 loses; windows over ready-queue
+    # slots lose 3-4%; the 4K bucket keeps the shard order (+0.3-1% with XCD).
+    XCD_WINDOW = READY_ORDER_MIN_M_TILES > 0
+    XCD_WINDOW_M = 8
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -298,6 +307,7 @@ def compile_mega_moe_stage1(
         f"{'_kp2' if PAIR_K else ''}"
         f"{'_ac32' if NARROW_FINAL_A else ''}"
         f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
+        f"{f'_xw{XCD_WINDOW_M}' if XCD_WINDOW else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -576,12 +586,17 @@ def compile_mega_moe_stage1(
         num_m_tiles = ceildiv(num_valid, fx.Int32(sort_block_m))
         total_work = num_m_tiles * fx.Int32(N_TILES)
         use_ready_order = fx.Int32(0) == 1
+        use_xcd = fx.Int32(0) == 1
         if const_expr(compact_dispatch):
             max_expert_tiles = ptr_buf_tensor(a_max_expert_tiles, fx.Int32)[
                 fx.Int32(0)
             ]
             use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
-            if const_expr(READY_ORDER_MIN_M_TILES > 0):
+            if const_expr(XCD_WINDOW):
+                use_xcd = (max_expert_tiles * fx.Int32(4) < num_m_tiles) & (
+                    num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
+                )
+            elif const_expr(READY_ORDER_MIN_M_TILES > 0):
                 use_ready_order = use_ready_order | (
                     num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
                 )
@@ -638,7 +653,62 @@ def compile_mega_moe_stage1(
         while consumer_active:
             if tid == fx.Int32(0):
                 first_work = fx.Int32(0)
-                if const_expr(compact_dispatch):
+                if const_expr(compact_dispatch and XCD_WINDOW):
+                    if use_xcd:
+                        # Head h serves windows w = q*8 + h; each window is
+                        # n-outer / m-inner.  Only the final window is short,
+                        # and its dead slots end that head, so a dead slot or
+                        # w >= nwin both mean "move on to the next head".
+                        xw = fx.Int32(XCD_WINDOW_M)
+                        xu = fx.Int32(XCD_WINDOW_M * N_TILES)
+                        nwin = ceildiv(num_m_tiles, xw)
+                        xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                        xflat = total_work
+                        for xi in range_constexpr(8):
+                            if xflat == total_work:
+                                xsh = (xcd + fx.Int32(xi)) & fx.Int32(7)
+                                xj = fx.Int32(
+                                    comm_ops.atomic_add_agent(
+                                        a_work_head + fx.Int64(xsh) * 64,
+                                        fx.Int32(1),
+                                    )
+                                )
+                                xq = xj // xu
+                                xr = xj - xq * xu
+                                xwin = xq * fx.Int32(8) + xsh
+                                xm0 = xwin * xw
+                                xrem = num_m_tiles - xm0
+                                xwe = (xrem < xw).select(xrem, xw)
+                                xwe = (xwe < fx.Int32(1)).select(fx.Int32(1), xwe)
+                                xn = xr // xwe
+                                xcand = (xm0 + xr - xn * xwe) * fx.Int32(
+                                    N_TILES
+                                ) + xn
+                                xok = (xwin < nwin) & (
+                                    xr < xwe * fx.Int32(N_TILES)
+                                )
+                                xflat = xok.select(xcand, total_work)
+                        first_work = xflat
+                    elif use_ready_order:
+                        first_work = fx.Int32(
+                            comm_ops.atomic_add_agent(
+                                a_work_head,
+                                fx.Int32(work_batch),
+                            )
+                        )
+                    else:
+                        local_work = fx.Int32(
+                            comm_ops.atomic_add_agent(
+                                a_work_head
+                                + fx.Int64(work_shard) * 64,
+                                fx.Int32(work_batch),
+                            )
+                        )
+                        first_work = (
+                            work_shard
+                            + local_work * fx.Int32(WORK_SHARDS)
+                        )
+                elif const_expr(compact_dispatch):
                     if use_ready_order:
                         first_work = fx.Int32(
                             comm_ops.atomic_add_agent(
