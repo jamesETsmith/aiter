@@ -263,6 +263,9 @@ def compile_mega_moe_stage1(
         and not NARROW_FINAL_A
         else ()
     )
+    # Same gate: the fused kernels' lean evec 8 store pass (no scratch reloads between the output stores) and
+    # per-tile opaque final-step A offsets (tile_zero), so neither is hoisted and spilled at the VGPR cap.
+    LEAN_EPI = bool(TAIL_SHORT_ROWS)
     dispatch_path = "fixedslot" if fixed_slot_dispatch else "compact"
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     # Activation is baked into the epilogue, so it (and its baked beta/linear_beta)
@@ -347,6 +350,7 @@ def compile_mega_moe_stage1(
         f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
         f"{f'_xw{XCD_WINDOW_M}' if XCD_WINDOW else ''}"
         f"{f'_xe{XE_GM}i{int(XE_INTERLEAVE)}m{XE_MIN_M_TILES}' if XE_WALK else ''}"
+        f"{'_el1tz1' if LEAN_EPI else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -606,6 +610,7 @@ def compile_mega_moe_stage1(
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
             tail_short_rows=TAIL_SHORT_ROWS,
+            fused_v8=LEAN_EPI, epi_lean=int(LEAN_EPI), tile_zero=LEAN_EPI,
         )
 
         if tid == fx.Int32(0):

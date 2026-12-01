@@ -28,6 +28,45 @@ from .gemm_util import (
 # Cache policy (sc0|nt) of do_tile_la's B-scale loads and epilogue stores.
 _LA_CM = 3
 
+# A-major K step split by ksub (_call_pipe_am_ks): the next step's B[*][ks] loads are issued right after
+# the last MFMA that reads B[*][ks], so the loop-carried B registers can coalesce with their prefetch and
+# the back edge needs no B copies (which forced a vmcnt(0) drain of the prefetch every K step).
+_AM_KSPLIT = True
+# A operand ds_reads issued this many (mi, ksub) groups ahead of their MFMAs (0 = read on use).
+_AM_A_DEPTH = 1
+
+
+def _call_pipe_am_ks(mfma, a_load, b_prev, acc, sa, sb, load_pack):
+    """ksub-outer / mi-inner A-major pipe; per accumulator the order is still ks0 then ks1 within a step."""
+    nn = mfma._num_acc_n
+    mr = mfma._m_repeat
+    ng = _PACK * mr
+    b_next = [[None] * _PACK for _ in range(nn)]
+    a_q = [a_load(g % mr, g // mr) for g in range(min(_AM_A_DEPTH, ng))]
+    for ksub in range_constexpr(_PACK):
+        for mi in range_constexpr(mr):
+            g = ksub * mr + mi
+            if _AM_A_DEPTH > 0:
+                a_op = a_q.pop(0)
+                g1 = g + _AM_A_DEPTH
+                if g1 < ng:
+                    a_q.append(a_load(g1 % mr, g1 // mr))
+            else:
+                a_op = a_load(mi, ksub)
+            sa_v = sa[mi // _PACK]
+            ia = mi % _PACK
+            for ni in range_constexpr(nn):
+                aidx = mfma.idx(mi, ni)
+                acc[aidx] = mfma._mfma(
+                    a_op, b_prev[ni][ksub], acc[aidx], sa_v, sb[ni // _PACK], ksub, ia, ni % _PACK,
+                )
+        # b_prev[*][ksub] is dead from here: keep its refill below every MFMA that read it.
+        rocdl.sched_barrier(0)
+        for ni in range_constexpr(nn):
+            b_next[ni][ksub] = load_pack(ni, ksub)
+        rocdl.sched_barrier(0)
+    return acc, b_next
+
 
 class _LdsF32View:
     def __init__(self, ptr):
@@ -154,19 +193,25 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             def load_next(ni, _kn=spn):
                 return b_loader.load_ni(b_row, ni, _kn)
 
-            call_pipe = (
-                mfma.call_pipe_am
-                if mfma_amajor
-                else mfma.call_pipe
-            )
-            acc, b_next = call_pipe(
-                a_load,
-                b_prev,
-                acc,
-                sa,
-                sb,
-                load_next,
-            )
+            if const_expr(mfma_amajor and _AM_KSPLIT):
+                def load_pack(ni, ks, _kn=spn):
+                    return b_loader._load_pack(b_row, ni, _kn, ks)
+
+                acc, b_next = _call_pipe_am_ks(mfma, a_load, b_prev, acc, sa, sb, load_pack)
+            else:
+                call_pipe = (
+                    mfma.call_pipe_am
+                    if mfma_amajor
+                    else mfma.call_pipe
+                )
+                acc, b_next = call_pipe(
+                    a_load,
+                    b_prev,
+                    acc,
+                    sa,
+                    sb,
+                    load_next,
+                )
             if const_expr(async_a_copy):
                 wait_lds_barrier(
                     NUM_ACC_N * _PACK
@@ -556,7 +601,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
                 not short_rows and not fold_rows and indexed_input and row_map is None and plan_lookup is None
                 and lookahead == 0 and not indirect_input and a_dtype == "fp8"
                 and use_tile_resource and out_tensor is not None and out_dtype == "fp8" and evec == 8
-                and not epi_lean))
+                and not (epi_lean & 2)))
     if const_expr(not short_rows):
         return expert_of_flat, do_scheduled_tile
     assert lookahead == 0 and not indirect_input and sort_block_m % short_rows == 0 and a_dtype == "fp8"
