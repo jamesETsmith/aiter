@@ -298,6 +298,8 @@ def compile_mega_moe_stage1(
         f"{'_ac32' if NARROW_FINAL_A else ''}"
         f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
         f"{'_xae' if compact_dispatch else ''}"
+        # _tzf1: tile_zero GEMM1 tail and one per-tile system acquire (thread 0).
+        "_tzf1"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -555,6 +557,7 @@ def compile_mega_moe_stage1(
             narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+            tile_zero=True,
         )
 
         if tid == fx.Int32(0):
@@ -635,10 +638,14 @@ def compile_mega_moe_stage1(
                         fx.barrier()
                     elif not use_ready_order:
                         # Ready-order waits for the tile in the scheduler block.
+                        # One system acquire per tile, issued by the waiting
+                        # thread before the barrier (as for PLAN_READY): the
+                        # cache invalidation is CU/L2-wide, so a per-wave fence
+                        # only repeated it 8x.
                         if tid == fx.Int32(0):
                             _wait_tile_payload(work)
+                            comm_ops.fence_system_acquire()
                         fx.barrier()
-                        comm_ops.fence_system_acquire()
                     _do_scheduled_tile(work)
 
         while consumer_active:
