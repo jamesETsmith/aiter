@@ -61,6 +61,10 @@ _FP8_GROUP_SIZE = 64
 # Launches of at least this many rows get the prefill config. Row count is the
 # only signal, and decode is slower with it, so this sits above decode batch sizes.
 _PREFILL_MIN_ROWS = 2048
+# Persistent grid for the 64-head dsv4 prefill instance (see the launch); its
+# 152 KB of LDS already holds one workgroup per CU.
+_DSV4_PERSIST = True
+_DSV4_PERSIST_WG_PER_CU = 1
 
 # Split-K cap
 _MAX_SPLITS = 64
@@ -1008,6 +1012,32 @@ def _pa_decode_sparse_gfx950_gluon(
     # Grid dim 0 varies fastest and XCD assignment is round-robin over the linear
     # workgroup id, so the axis order decides what shares an XCD's L2.
     grid = (num_queries, grid_splits, heads_blocks)
+    # The 64-head dsv4 prefill instance runs persistent: one program per CU walks
+    # tokens with a stride, so the per-token prologue and wave launch overlap
+    # instead of starting cold for every token.
+    persist = (
+        _DSV4_PERSIST
+        and packed_fp8
+        and main_fmt == extra_fmt == "fp8_dsv4_mla"
+        and has_extra
+        and BLOCK_M == 64
+        and heads_blocks == 1
+        and num_splits == 1
+        and grid_splits == 1
+        and xcd_remap == 0
+        and prefill
+        and (inv_rope or out_scale is not None)
+        and num_queries > get_num_sms()
+    )
+    persist_kw = {}
+    if persist:
+        n_prog = get_num_sms() * _DSV4_PERSIST_WG_PER_CU
+        grid = (min(n_prog, num_queries), 1, 1)
+        persist_kw = {
+            "num_tokens": num_queries,
+            "persist_stride": grid[0],
+            "PERSIST": True,
+        }
     _sparse_mla_gfx950[grid](
         q,
         cache,
@@ -1084,6 +1114,7 @@ def _pa_decode_sparse_gfx950_gluon(
         **prefill_kw,
         # The epilogue runs where the output is written.
         **(epilogue if num_splits == 1 else {}),
+        **persist_kw,
         enable_fp_fusion=True,
     )
 

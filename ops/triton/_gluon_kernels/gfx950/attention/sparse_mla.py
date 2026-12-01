@@ -2734,6 +2734,13 @@ def _sparse_mla(
     os_stride0: gl.constexpr = 0,
     INV_ROPE: gl.constexpr = False,
     OUT_MXFP8: gl.constexpr = False,
+    # PERSIST (DSV4_BIG only): a 1-D grid of persist_stride programs, each walking
+    # tokens pid, pid + persist_stride, ... < num_tokens.
+    num_tokens=0,
+    persist_stride=1,
+    PERSIST: gl.constexpr = False,
+    # Under PERSIST, load the next token's Q under this token's epilogue.
+    PERSIST_PREFETCH_Q: gl.constexpr = True,
 ):
     """One program = (query, split, head-block). Two-loop: main (SWA) then
     extra (top-k). Without SPLIT_K it writes the output directly; otherwise it
@@ -2894,6 +2901,257 @@ def _sparse_mla(
         NOPE_CHUNK,
         CHUNK_AXIS,
     )
+
+    if PERSIST:
+        # Persistent DSV4_BIG walk: one program per CU loops over tokens, so the
+        # per-token prologue (indptr, Q, tile-0 slot ids) and wave launch are not
+        # paid cold for each of the ~16K tokens. Per-token math is the code below.
+        gl.static_assert(
+            DSV4_BIG
+            and cfg.Q_LDS
+            and not ROPE_SEPARATE
+            and not FP8_MFMA
+            and not Q_FP8
+            and not HAS_LSE
+            and (INV_ROPE or OUT_MXFP8),
+            "PERSIST is the DSV4_BIG bf16 prefill walk with the fused epilogue",
+        )
+        P_RCP_LN2: gl.constexpr = 1.4426950408889634
+        p_qk_scale = scale * P_RCP_LN2
+        p_offs_m_q = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.blocked_q))
+        p_offs_d_q = gl.arange(0, HEAD_SIZE, layout=gl.SliceLayout(0, cfg.blocked_q))
+        p_h_mask_q = p_offs_m_q < num_heads
+        p_h_k_slot = gl.arange(0, BLOCK_K, layout=cfg.slot_l)
+        p_h_k_rope = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(1, cfg.gather_rope_l))
+        p_h_k_col = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, cfg.qk_layout))
+        p_offs_m_pv = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.pv_layout))
+        p_head_mask_pv = p_offs_m_pv < num_heads
+        P_EPI_L: gl.constexpr = gl.BlockedLayout(
+            [1, 32], [16, 4], [NUM_WARPS // cfg.N_WARPS, cfg.N_WARPS], [1, 0]
+        )
+        # Token pid's prologue issues here; every later token's issues under the
+        # previous token's epilogue (bottom of the loop), carried in registers.
+        p_tok0 = gl.program_id(0)
+        n_main_start = gl.load(main_indptr_ptr + p_tok0)
+        n_main_len = gl.load(main_indptr_ptr + p_tok0 + 1) - n_main_start
+        n_extra_start = gl.load(extra_indptr_ptr + p_tok0)
+        n_extra_len = gl.load(extra_indptr_ptr + p_tok0 + 1) - n_extra_start
+        if PERSIST_PREFETCH_Q:
+            n_q = gl.amd.cdna4.buffer_load(
+                ptr=q_ptr,
+                offsets=(
+                    p_tok0 * q_stride0
+                    + p_offs_m_q[:, None] * q_stride1
+                    + p_offs_d_q[None, :]
+                ).to(gl.int32),
+                mask=p_h_mask_q[:, None],
+                other=0.0,
+                cache=Q_CACHE,
+            )
+        n_mg, n_mr, n_mc = _dsv4_slot_ids(
+            cfg,
+            main_indices_ptr + n_main_start,
+            0,
+            n_main_len,
+            p_h_k_slot,
+            p_h_k_rope,
+            p_h_k_col,
+            True,
+        )
+        n_eg, n_er, n_ec = _dsv4_slot_ids(
+            cfg,
+            extra_indices_ptr + n_extra_start,
+            0,
+            n_extra_len,
+            p_h_k_slot,
+            p_h_k_rope,
+            p_h_k_col,
+            True,
+        )
+        for tok in range(p_tok0, num_tokens, persist_stride):
+            t_main_start = n_main_start
+            t_main_len = n_main_len
+            t_extra_start = n_extra_start
+            t_extra_len = n_extra_len
+            if PERSIST_PREFETCH_Q:
+                t_q = n_q
+            else:
+                t_q = gl.amd.cdna4.buffer_load(
+                    ptr=q_ptr,
+                    offsets=(
+                        tok * q_stride0
+                        + p_offs_m_q[:, None] * q_stride1
+                        + p_offs_d_q[None, :]
+                    ).to(gl.int32),
+                    mask=p_h_mask_q[:, None],
+                    other=0.0,
+                    cache=Q_CACHE,
+                )
+            t_main_ids0 = (n_mg, n_mr, n_mc)
+            t_extra_ids0 = (n_eg, n_er, n_ec)
+            # Next token (clamped: the last iteration's prefetch is in range and
+            # unused). Its indptr scalars issue now, well ahead of their use.
+            nxt = gl.minimum(tok + persist_stride, num_tokens - 1)
+            n_main_start = gl.load(main_indptr_ptr + nxt)
+            n_main_len = gl.load(main_indptr_ptr + nxt + 1) - n_main_start
+            n_extra_start = gl.load(extra_indptr_ptr + nxt)
+            n_extra_len = gl.load(extra_indptr_ptr + nxt + 1) - n_extra_start
+            t_q_dot = gl.allocate_shared_memory(
+                gl.bfloat16, [BLOCK_M, HEAD_SIZE], cfg.q_shared
+            )
+            t_q_dot.store(t_q.to(gl.bfloat16))
+            t_m_i = gl.full(
+                [BLOCK_M],
+                float("-inf"),
+                gl.float32,
+                layout=gl.SliceLayout(1, cfg.qk_layout),
+            )
+            t_l_i = gl.zeros(
+                [BLOCK_M], gl.float32, layout=gl.SliceLayout(1, cfg.qk_layout)
+            )
+            t_acc = gl.zeros([BLOCK_M, HEAD_SIZE], gl.float32, layout=cfg.pv_layout)
+            t_kv_smem = gl.allocate_shared_memory(
+                gl.bfloat16, [BLOCK_K, HEAD_SIZE], cfg.kv_shared
+            )
+            t_red_smem = gl.allocate_shared_memory(
+                gl.float32,
+                [2 * BLOCK_M, cfg.N_WARPS],
+                gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0]),
+            )
+            t_main_seg = Seg(
+                main_fmt,
+                main_cache_ptr,
+                main_cache_bf16_ptr,
+                main_cache_ptr,
+                main_indices_ptr,
+                t_main_start,
+                main_cs0,
+                main_num_rows,
+                t_main_start,
+            )
+            t_m_i, t_l_i, t_acc = _segment(
+                cfg,
+                t_main_seg,
+                t_q_dot,
+                t_q_dot,
+                0,
+                t_main_len,
+                t_m_i,
+                t_l_i,
+                t_acc,
+                p_head_mask_pv,
+                p_qk_scale,
+                1.0,
+                t_kv_smem,
+                t_kv_smem,
+                t_red_smem,
+                DSV4_PREFETCH,
+                DSV4_BIG,
+                t_main_ids0,
+            )
+            t_extra_seg = Seg(
+                extra_fmt,
+                extra_cache_ptr,
+                extra_cache_bf16_ptr,
+                extra_cache_ptr,
+                extra_indices_ptr,
+                t_extra_start,
+                extra_cs0,
+                extra_num_rows,
+                t_extra_start,
+            )
+            t_m_i, t_l_i, t_acc = _segment(
+                cfg,
+                t_extra_seg,
+                t_q_dot,
+                t_q_dot,
+                0,
+                t_extra_len,
+                t_m_i,
+                t_l_i,
+                t_acc,
+                p_head_mask_pv,
+                p_qk_scale,
+                1.0,
+                t_kv_smem,
+                t_kv_smem,
+                t_red_smem,
+                DSV4_PREFETCH,
+                DSV4_BIG,
+                t_extra_ids0,
+            )
+            # Next token's Q and tile-0 slot ids, in the epilogue's shadow.
+            if PERSIST_PREFETCH_Q:
+                n_q = gl.amd.cdna4.buffer_load(
+                    ptr=q_ptr,
+                    offsets=(
+                        nxt * q_stride0
+                        + p_offs_m_q[:, None] * q_stride1
+                        + p_offs_d_q[None, :]
+                    ).to(gl.int32),
+                    mask=p_h_mask_q[:, None],
+                    other=0.0,
+                    cache=Q_CACHE,
+                )
+            n_mg, n_mr, n_mc = _dsv4_slot_ids(
+                cfg,
+                main_indices_ptr + n_main_start,
+                0,
+                n_main_len,
+                p_h_k_slot,
+                p_h_k_rope,
+                p_h_k_col,
+                True,
+            )
+            n_eg, n_er, n_ec = _dsv4_slot_ids(
+                cfg,
+                extra_indices_ptr + n_extra_start,
+                0,
+                n_extra_len,
+                p_h_k_slot,
+                p_h_k_rope,
+                p_h_k_col,
+                True,
+            )
+            t_m_pv = gl.convert_layout(t_m_i, gl.SliceLayout(1, cfg.pv_layout))
+            t_l_pv = gl.convert_layout(t_l_i, gl.SliceLayout(1, cfg.pv_layout))
+            if HAS_SINK:
+                t_sink = (
+                    gl.amd.cdna4.buffer_load(
+                        ptr=attn_sink_ptr,
+                        offsets=p_offs_m_pv,
+                        mask=p_head_mask_pv,
+                        other=float("-inf"),
+                    ).to(gl.float32)
+                    * P_RCP_LN2
+                )
+                t_m_final = _max2(t_m_pv, t_sink)
+                t_alpha = gl.exp2(t_m_pv - t_m_final)
+                t_l_final = t_l_pv * t_alpha + gl.exp2(t_sink - t_m_final)
+                t_acc = t_acc * t_alpha[:, None]
+            else:
+                t_l_final = t_l_pv
+            t_one_over_l = 1.0 / t_l_final
+            t_out = t_acc * t_one_over_l[:, None]
+            _epilogue_store(
+                t_out,
+                out_ptr,
+                out_stride0,
+                out_stride1,
+                tok,
+                0,
+                num_heads,
+                P_EPI_L,
+                pos_ptr,
+                cos_sin_ptr,
+                cs_stride,
+                out_scale_ptr,
+                os_stride0,
+                ROPE_DIM,
+                INV_ROPE,
+                OUT_MXFP8,
+            )
+        return
 
     h_off = pid_h * BLOCK_M
 
