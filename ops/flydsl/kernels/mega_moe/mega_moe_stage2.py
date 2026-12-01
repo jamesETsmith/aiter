@@ -154,11 +154,11 @@ def _fp8_quant_1x32_lean(vals, route_i8=False):
     lane derives the E8M0 scale itself. ``route_i8``: the values are packed as offset int8 (u8 = q + 128,
     q = round(v / scale) in [-127, 127], max / scale <= 127) instead of E4M3. Returns the scale and the packed
     words."""
-    assert len(vals) == 8
+    assert len(vals) in (8, 16)
     local_max = fabs_f32(vals[0])
-    for q in range_constexpr(1, 8):
+    for q in range_constexpr(1, len(vals)):
         local_max = local_max.maximumf(fabs_f32(vals[q]))
-    local_max = fx.coop.warp_max(local_max, width=4)
+    local_max = fx.coop.warp_max(local_max, width=32 // len(vals))
     e8m0 = _fp8_scale_e8m0(local_max, 0x3C010204 if route_i8 else 0x3B124925)
     if const_expr(route_i8):
         return e8m0, _pack_offset_u8(vals, e8m0)
@@ -929,51 +929,88 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                    * fx.Int32(64) + (mem_l & fx.Int32(63)))
             return valid.select(key, fx.Int32(-1))
 
-        def group_serve(region, lid, nb, members):
-            """Sum the (lid, nb) chunk of a complete group from the partial rows and send it (group_send's math)."""
+        def decode_key(k):
+            """(region, lid, nb, members) of a packed completed-chunk key (k >= 0)."""
+            c_k = k.shrui(fx.Int32(6))
+            rl_k = c_k.shrui(fx.Int32(4))
+            return (rl_k.shrui(fx.Int32(log2_max_tok)), rl_k & fx.Int32(max_tok - 1), c_k & fx.Int32(15),
+                    k & fx.Int32(63))
+
+        def group_serve2(key_a, key_b):
+            """Sum and send two completed (lid, nb) chunks at once (group_send's math, bit for bit): lanes 0..31
+            serve key_a, lanes 32..63 key_b (key_b < 0: none), 16 bytes a lane. The two chunks may live in different
+            partial regions (more than one 32-bit buffer range apart), so every access is issued once per half
+            through that half's descriptor with the other half's lanes out of bounds (loads return 0, stores drop)."""
             from flydsl.expr.rocdl import cvt_pk_f32_fp8
             oob = fx.Int32(_comb_inp_nbytes)
-            src = arg_partial + fx.Int64(region) * fx.Int64(_comb_inp_nbytes)
-            src_pl = ptr_buf_tensor(src, fx.Int32, unit_elems=2, num_records_bytes=_comb_inp_nbytes, unit_stride=1)
-            src_dw = ptr_buf_tensor(src, fx.Int32, num_records_bytes=_comb_inp_nbytes)
-            row0 = lid * fx.Int32(topk)
+            has_b = key_b >= fx.Int32(0)
+            region_a, lid_a, nb_a, mem_a = decode_key(key_a)
+            region_b, lid_b, nb_b, mem_b = decode_key(has_b.select(key_b, key_a))
+            mem_b = has_b.select(mem_b, fx.Int32(0))
+            hb = lane >= fx.Int32(32)
+            ha = lane < fx.Int32(32)
+            lp = lane & fx.Int32(31)
+            halves = ((ha, region_a, lid_a, nb_a, mem_a), (hb, region_b, lid_b, nb_b, mem_b))
+            srcs = []
+            for h_on, region, lid, nb, members in halves:
+                src = arg_partial + fx.Int64(region) * fx.Int64(_comb_inp_nbytes)
+                srcs.append((
+                    ptr_buf_tensor(src, fx.Int32, unit_elems=4, num_records_bytes=_comb_inp_nbytes, unit_stride=1),
+                    ptr_buf_tensor(src, fx.Int32, num_records_bytes=_comb_inp_nbytes)))
             pls = []
             scs = []
             for j in range_constexpr(topk):
-                m_j = ((members >> fx.Int32(j)) & fx.Int32(1)) != fx.Int32(0)
-                rbj = (row0 + fx.Int32(j)) * fx.Int32(_row_nbytes)
-                pl_off = m_j.select(rbj + nb * fx.Int32(512) + lane * fx.Int32(8), oob)
-                pls.append(buf_copy_load(src_pl, pl_off // fx.Int32(4), fx.Int32, unit_elems=2,
-                                         cache_modifier=_SC0_SC1_CACHE))
-                sc_off = m_j.select(rbj + fx.Int32(N_OUT) + nb * fx.Int32(16) + (lane >> fx.Int32(4)) * fx.Int32(4),
-                                    oob)
-                scs.append(buf_copy_load(src_dw, sc_off // fx.Int32(4), fx.Int32, 1, cache_modifier=_SC0_SC1_CACHE))
-            byte_shift = ((lane >> fx.Int32(2)) & fx.Int32(3)) * fx.Int32(8)
-            acc = [fx.Float32(0.0)] * 8
+                pl_h = []
+                sc_h = []
+                for hi_ in range_constexpr(2):
+                    h_on, region, lid, nb, members = halves[hi_]
+                    src_pl, src_dw = srcs[hi_]
+                    m_j = h_on & (((members >> fx.Int32(j)) & fx.Int32(1)) != fx.Int32(0))
+                    rbj = (lid * fx.Int32(topk) + fx.Int32(j)) * fx.Int32(_row_nbytes)
+                    pl_off = m_j.select(rbj + nb * fx.Int32(512) + lp * fx.Int32(16), oob)
+                    pl_h.append(fx.Vector(buf_copy_load(src_pl, pl_off // fx.Int32(4), fx.Int32, unit_elems=4,
+                                                        cache_modifier=_SC0_SC1_CACHE)))
+                    sc_off = m_j.select(rbj + fx.Int32(N_OUT) + nb * fx.Int32(16) + (lp >> fx.Int32(3)) * fx.Int32(4),
+                                        oob)
+                    sc_h.append(fx.Int32(buf_copy_load(src_dw, sc_off // fx.Int32(4), fx.Int32, 1,
+                                                       cache_modifier=_SC0_SC1_CACHE)))
+                pls.append(pl_h)
+                scs.append(sc_h)
+            # All 4 * topk loads in flight before any is consumed (one round trip; left alone, the scheduler
+            # interleaves each member's decode with the next member's loads, a vmcnt(0) per member).
+            rocdl.sched_barrier(0)
+            pls = [[fx.Int32(ph[0][w]) | fx.Int32(ph[1][w]) for w in range_constexpr(4)] for ph in pls]
+            scs = [sh[0] | sh[1] for sh in scs]
+            byte_shift = ((lp >> fx.Int32(1)) & fx.Int32(3)) * fx.Int32(8)
+            acc = [fx.Float32(0.0)] * 16
             for j in range_constexpr(topk):
-                sc = fx.Int32(scs[j]).shrui(byte_shift) & fx.Int32(0xFF)
+                sc = scs[j].shrui(byte_shift) & fx.Int32(0xFF)
                 scale_f = (sc << fx.Int32(23)).bitcast(fx.Float32)
-                pv = fx.Vector(pls[j])
-                for w in range_constexpr(2):
-                    word = fx.Int32(pv[w])
+                for w in range_constexpr(4):
+                    word = pls[j][w]
                     lo = fx.Vector(cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=word, word_sel=False))
                     hi = fx.Vector(cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=word, word_sel=True))
                     dec = [lo[0], lo[1], hi[0], hi[1]]
                     for q in range_constexpr(4):
                         acc[w * 4 + q] = acc[w * 4 + q] + fx.Float32(dec[q]) * scale_f
             e8m0, words = _fp8_quant_1x32_lean(acc, route_i8=True)
-            s0 = fx.Int32(topk - 1)
-            for j in range_constexpr(topk - 2, -1, -1):
-                s0 = (((members >> fx.Int32(j)) & fx.Int32(1)) != fx.Int32(0)).select(fx.Int32(j), s0)
-            home = (region >= fx.Int32(rank)).select(region + fx.Int32(1), region)
-            dst_base = peer_sgprs[0]
-            for pe_k in range_constexpr(1, len(peer_sgprs)):
-                dst_base = (home == fx.Int32(pe_k)).select(peer_sgprs[pe_k], dst_base)
-            dst_row = (row0 + s0) * fx.Int32(_row_nbytes)
-            store_peer_ev(dst_base, dst_row + nb * fx.Int32(512) + lane * fx.Int32(8), words, fx.Int32, 2)
-            leader = (lane & fx.Int32(3)) == fx.Int32(0)
-            so = leader.select(dst_row + fx.Int32(N_OUT) + nb * fx.Int32(16) + lane // fx.Int32(4), oob)
-            store_peer_ev(dst_base, so, e8m0.to(fx.Int8), fx.Int8, 1)
+            leader = (lp & fx.Int32(1)) == fx.Int32(0)
+            for hi_ in range_constexpr(2):
+                h_on, region, lid, nb, members = halves[hi_]
+                if const_expr(hi_ == 1):
+                    h_on = h_on & has_b
+                s0 = fx.Int32(topk - 1)
+                for j in range_constexpr(topk - 2, -1, -1):
+                    s0 = (((members >> fx.Int32(j)) & fx.Int32(1)) != fx.Int32(0)).select(fx.Int32(j), s0)
+                home = (region >= fx.Int32(rank)).select(region + fx.Int32(1), region)
+                dst_base = peer_sgprs[0]
+                for pe_k in range_constexpr(1, len(peer_sgprs)):
+                    dst_base = (home == fx.Int32(pe_k)).select(peer_sgprs[pe_k], dst_base)
+                dst_row = (lid * fx.Int32(topk) + s0) * fx.Int32(_row_nbytes)
+                po = h_on.select(dst_row + nb * fx.Int32(512) + lp * fx.Int32(16), oob)
+                store_peer_ev(dst_base, po, words, fx.Int32, 4)
+                so = (h_on & leader).select(dst_row + fx.Int32(N_OUT) + nb * fx.Int32(16) + (lp >> fx.Int32(1)), oob)
+                store_peer_ev(dst_base, so, e8m0.to(fx.Int8), fx.Int8, 1)
 
         def pend_addr():
             # Spare tail (past its two stash rows) of the wave's first stash slab row: one completed-chunk key per
@@ -981,21 +1018,54 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             # writes to it end before the wave's own epilogue reads, as for the stash rows).
             return lds_base_i32 + stash_addr(fx.Int32(0)) + fx.Int32(2 * _STASH_ROW_BYTES) + lane * fx.Int32(4)
 
-        def pending_keys():
-            """The parked completed-chunk keys (uniform; < 0: none), read before the unit's A DMA is issued."""
-            v = fx.Int32(lds_vec_load(pend_addr(), fx.Int32(0), T.i32, T.i32))
-            return [fx.Int32(rocdl.readlane(T.i32, v, i)) for i in range_constexpr(stash_rows)]
+        def pending_keys(bal=None):
+            """The parked completed-chunk keys (uniform; < 0: none), read before the unit's A DMA is issued.
+            bal (WG-uniform i1, true: balanced serve): lane l reads wave l // stash_rows's word l % stash_rows, so
+            every wave holds all NW waves' keys (read after a barrier that follows their park stores)."""
+            if const_expr(bal is None):
+                return fx.Int32(lds_vec_load(pend_addr(), fx.Int32(0), T.i32, T.i32))
+            all_addr = (lds_base_i32 + fx.Int32(stash_off0 + 2 * _STASH_ROW_BYTES)
+                        + (lane // fx.Int32(stash_rows)) * fx.Int32(BN * 4)
+                        + (lane & fx.Int32(stash_rows - 1)) * fx.Int32(4))
+            addr = bal.select(all_addr, pend_addr())
+            return fx.Int32(lds_vec_load(addr, fx.Int32(0), T.i32, T.i32))
 
-        def serve_keys(ks):
-            for i in range_constexpr(stash_rows):
-                k_i = ks[i]
-                if k_i >= fx.Int32(0):
-                    c_i = k_i.shrui(fx.Int32(6))
-                    nb_i = c_i & fx.Int32(15)
-                    rl_i = c_i.shrui(fx.Int32(4))
-                    lid_i = rl_i & fx.Int32(max_tok - 1)
-                    region_i = rl_i.shrui(fx.Int32(log2_max_tok))
-                    group_serve(region_i, lid_i, nb_i, k_i & fx.Int32(63))
+        def compact_keys(v, bal=None):
+            """Compact the completed-chunk keys held by lanes < stash_rows of ``v`` (bal: all NW * stash_rows lanes;
+            others / < 0: none) into lanes 0..cnt-1 through the spare tail of the wave's chunk-0 stash slab row (past
+            the pend words; wave-private, idle outside the epilogue). LDS only: done before a unit's A DMA."""
+            n_lim = fx.Int32(stash_rows)
+            if const_expr(bal is not None):
+                n_lim = bal.select(fx.Int32(NW * stash_rows), n_lim)
+            valid = (v >= fx.Int32(0)) & (lane < n_lim)
+            mask = fx.Int64(rocdl.ballot(T.i64, valid))
+            m_lo = fx.Int32(mask & fx.Int64(0xFFFFFFFF))
+            m_hi = fx.Int32(mask >> fx.Int64(32))
+            cnt = fx.Int32(fx.Int64(fx.math.ctpop(mask)))
+            pos = rocdl.mbcnt_lo(T.i32, m_lo.ir_value(), fx.Int32(0).ir_value())
+            pos = fx.Int32(rocdl.mbcnt_hi(T.i32, m_hi.ir_value(), pos))
+            scr = lds_base_i32 + stash_addr(fx.Int32(0)) + fx.Int32(2 * _STASH_ROW_BYTES + 256)
+            if valid:
+                fx.ptr_store(v, lds_typed_ptr(scr + pos * fx.Int32(4), T.i32, align=4))
+            c = fx.Int32(lds_vec_load(scr, lane * fx.Int32(4), T.i32, T.i32))
+            c = (lane < cnt).select(c, fx.Int32(-1))
+            return c, cnt
+
+        def serve_compacted(ck, bal=None):
+            """Serve compacted keys two a pass (one lane-parallel group_serve2 round trip per pair). bal: the keys
+            are all NW waves' (identical in every wave); wave w serves passes w, w + NW, ..."""
+            c, cnt = ck
+            n_pass = (cnt + fx.Int32(1)).shrui(fx.Int32(1))
+            p_lo = fx.Int32(0)
+            p_step = fx.Int32(1)
+            if const_expr(bal is not None):
+                p_lo = bal.select(fx.Int32(wave), p_lo)
+                p_step = bal.select(fx.Int32(NW), p_step)
+            for p in range(p_lo, n_pass, p_step):
+                p2 = fx.Int32(p) * fx.Int32(2)
+                key_a = fx.Int32(rocdl.readlane(T.i32, c, p2))
+                key_b = fx.Int32(rocdl.readlane(T.i32, c, p2 + fx.Int32(1)))
+                group_serve2(key_a, key_b)
 
         def group_arrive(key, park=False):
             """Count the partial rows of ``key`` (from group_keys, read before their stores were issued) and send
@@ -1022,7 +1092,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             if const_expr(park):
                 fx.ptr_store(done_i, lds_typed_ptr(pend_addr(), T.i32, align=4))
             else:
-                serve_keys([fx.Int32(rocdl.readlane(T.i32, done_i, i)) for i in range_constexpr(stash_rows)])
+                serve_compacted(compact_keys(done_i))
 
         def stash_read(row):
             """LDS reads of stash row ``row`` (runtime i32): its payload and scale / row-value dwords."""
@@ -1135,7 +1205,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 group_arrive(gkey, park=True)
             # fmt: on
 
-        def run_unskipped_unit(unit_bx, m_block_idx):
+        def run_unskipped_unit(unit_bx, m_block_idx, bal=None):
             skip = fx.Int32(0)
             m_row = m_block_idx * fx.Int32(BM)
             # Both metadata words of this unit, back to back (one round trip).
@@ -1167,19 +1237,20 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     first_src = stids_buf[m_row]
                     skip = (first_src == fx.Int32(npes * max_tok)).select(fx.Int32(1), skip)
             if skip == fx.Int32(0):
-                pk = pending_keys() if const_expr(fused_gs) else None
+                pk = compact_keys(pending_keys(bal), bal) if const_expr(fused_gs) else None
                 rocdl.sched_barrier(0)
                 issue_all_a_loads(m_row)
                 rocdl.sched_barrier(0)
                 if const_expr(fused_gs):
                     # The previous unit's completed chunks, behind this unit's A prologue DMA.
-                    serve_keys(pk)
+                    serve_compacted(pk, bal)
                     rocdl.sched_barrier(0)
                 run_unit(unit_bx, m_block_idx, trb_v, eid_raw)
 
         cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
         total_m_blocks = (cumsum0 + fx.Int32(BM - 1)) // fx.Int32(BM)
 
+        bal_serve = None  # WG-uniform i1 once the band walk is compiled (balanced cross-wave serve)
         if const_expr(not persist and g2_spart <= 0):
             bound = total_m_blocks * num_n_blocks
             if fx.Int32(bx_i32) < bound:
@@ -1268,6 +1339,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     band_on = band_on & (~use_xcd)
                 n_iters = band_on.select(b_lp, n_iters)
                 active = band_on | active
+                # Large M (band walk): the waves of a WG serve all NW waves' parked chunks in balanced passes
+                # (an unbalanced wave's serve round trips delay the K-loop's first barrier for every wave).
+                bal_serve = band_on
             for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
                 strided_m = m_slot + fx.Int32(_it) * active_cu
                 c_idx = fx.Int32(_it) + rot
@@ -1296,7 +1370,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     unit_bx = m_block * num_n_blocks + n_block_u
                     fx.barrier()
                     if m_block < total_m_blocks:
-                        run_unskipped_unit(unit_bx, m_block)
+                        run_unskipped_unit(unit_bx, m_block, bal_serve)
         else:
             m_slot = bx_i32 // num_n_blocks
             n_block = bx_i32 - m_slot * num_n_blocks
@@ -1329,7 +1403,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         if const_expr(deferred):
             # The last unit's rows (sentinels if this WG ran none) have no next K-loop to ride in.
             if const_expr(fused_gs):
-                serve_keys(pending_keys())
+                if const_expr(bal_serve is not None):
+                    fx.barrier()  # every wave's last park store before any wave reads all pend words
+                serve_compacted(compact_keys(pending_keys(bal_serve), bal_serve), bal_serve)
             drain_stash()
             if const_expr(fused_gs):
                 group_arrive(group_keys())
