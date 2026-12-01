@@ -657,6 +657,18 @@ _STASH_ROW_BYTES = 768
 _G2_ROUND_MAJOR_WALK = True
 # Fuse the owner-group pre-sum send into Stage 2 (chunk-granular completion counters, completer sends).
 _G2_FUSED_GROUP_SEND = True
+# group_fused value selecting the fused send with the expert-affinity walk (see compile_mega_moe_stage2).
+G2_GROUP_FUSED_XW = 2
+# Large-M expert-affinity walk (fused group send variant only): local expert e is pinned to XCD e % 8; the 32
+# workers of an XCD walk its experts in order, each expert as m-groups of at most _G2_XW_GM m-blocks, n-major /
+# m-inner inside a group, so concurrent WGs of one XCD share one expert's B panel and A tiles in its L2.
+# _G2_XW_INTERLEAVE: m-group g of an expert is {g, g+G, ...}, spanning all source-rank segments (link spread).
+# Measured at t16896 (vs the round-major walk, 5.70 ms): GM 12 -3.0% with temporal B loads (_G2_XW_NT False;
+# NT B loads evict the shared panels, -1.0%); GM 8 / 18 / 24 and interleave off (+1% / +4%) are worse.
+_G2_XW_WALK = True
+_G2_XW_GM = 12
+_G2_XW_INTERLEAVE = True
+_G2_XW_NT = False
 
 
 # fmt: off
@@ -669,9 +681,11 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     g2_bf16_lds: bool = False, p2p_quant_type: str = "none",
     fixed_slot_dispatch: bool = False, skew_cu: int = 0,
     runtime_pair_skip: bool = False, scatter_vec: int = 8, deferred_scatter: bool = False,
-    group_partial: bool = False, group_min_k: int = OWNER_GROUP_MIN_K, group_fused: bool = False):
+    group_partial: bool = False, group_min_k: int = OWNER_GROUP_MIN_K, group_fused: int = 0):
 # fmt: on
     """Compile fused GEMM2 and weighted cross-rank P2P scatter.
+
+    ``group_fused``: 0 off, 1 fused group-sum send, G2_GROUP_FUSED_XW fused send with the expert-affinity walk.
 
     ``deferred_scatter`` (requires the runtime contraction dim to equal ``inter_dim``): issue each unit's peer
     stores during the next unit's K-loop where the configuration allows it.
@@ -775,6 +789,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     if fused_gs:
         assert (npes - 1) * max_tok * _num_nb * 64 < (1 << 31) and _num_nb <= 16
     stash_off0 = a_end_row * BN * 4
+    xw_walk = bool(fused_gs and group_fused == G2_GROUP_FUSED_XW and _G2_ROUND_MAJOR_WALK and _G2_XW_WALK
+                   and xcd_sched and skew_cu > 0
+                   and SBM % BM == 0 and experts >= 1)
+    xw_epx = -(-experts // _G2_NUM_XCD)
+    if xw_walk:
+        use_nt = _G2_XW_NT
 
     @fx.struct
     class SharedStorage:
@@ -797,6 +817,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + (f"_grp1mk{group_min_k}" if group else "")
         + ("_gsf1" if fused_gs else "")
         + ("_rmw1" if fused_gs and _G2_ROUND_MAJOR_WALK else "")
+        + (f"_xw{_G2_XW_GM}i{int(_G2_XW_INTERLEAVE)}nt{int(use_nt)}" if xw_walk else "")
     )
 
     if _row_nbytes != (N_OUT + N_OUT // 32 if p2p_quant_type == "fp8_blockwise_1x32" else N_OUT * 2):
@@ -1228,6 +1249,39 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     band_on = band_on & (~use_xcd)
                 n_iters = band_on.select(b_lp, n_iters)
                 active = band_on | active
+            if const_expr(xw_walk):
+                # Expert-affinity walk: XCD x = bx % 8 owns local experts x, x+8, ...; its workers bx // 8 take
+                # units local, local + W, ... of the XCD's unit sequence (expert-major, m-group, n, m-inner).
+                xw_r = SBM // BM
+                xw_w = cu_num // _G2_NUM_XCD
+                ete_buf = ptr_buf_tensor(arg_expert_tile_end, fx.Int32)
+                bx_x = fx.Int32(bx_i32)
+                xw_x = bx_x % fx.Int32(_G2_NUM_XCD)
+                xw_local = bx_x // fx.Int32(_G2_NUM_XCD)
+                ete_last = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[fx.Int32(experts - 1)]))
+                xw_starts, xw_ms, xw_ps = [], [], []
+                xw_p = fx.Int32(0)
+                for j in range_constexpr(xw_epx):
+                    e_j = xw_x + fx.Int32(_G2_NUM_XCD * j)
+                    e_ok = e_j < fx.Int32(experts)
+                    e_s = e_ok.select(e_j, fx.Int32(experts - 1))
+                    e_p = (e_s > fx.Int32(0)).select(e_s - fx.Int32(1), fx.Int32(0))
+                    end_j = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[e_s])) * fx.Int32(xw_r)
+                    beg_raw = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[e_p])) * fx.Int32(xw_r)
+                    beg_j = (e_s > fx.Int32(0)).select(beg_raw, fx.Int32(0))
+                    m_raw = end_j - beg_j
+                    m_j = (e_ok & (m_raw > fx.Int32(0))).select(m_raw, fx.Int32(0))
+                    xw_starts.append(beg_j)
+                    xw_ms.append(m_j)
+                    xw_ps.append(xw_p)
+                    xw_p = xw_p + m_j * num_n_blocks
+                xw_u_rem = xw_p - xw_local
+                xw_u_rem = (xw_u_rem > fx.Int32(0)).select(xw_u_rem, fx.Int32(0))
+                xw_u_rem = (bx_x < fx.Int32(cu_num)).select(xw_u_rem, fx.Int32(0))
+                xw_iters = (xw_u_rem + fx.Int32(xw_w - 1)) // fx.Int32(xw_w)
+                xw_on = band_on & (ete_last * fx.Int32(xw_r) == total_m_blocks)
+                n_iters = xw_on.select(xw_iters, n_iters)
+                active = xw_on | active
             for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
                 strided_m = m_slot + fx.Int32(_it) * active_cu
                 c_idx = fx.Int32(_it) + rot
@@ -1252,6 +1306,38 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     x_m = m0 + (r - x_n * ge)
                     m_block = use_xcd.select(x_m, m_block)
                     n_block_u = use_xcd.select(x_n, n_block)
+                if const_expr(xw_walk):
+                    xu = xw_local + fx.Int32(_it) * fx.Int32(xw_w)
+                    xs = xw_starts[0]
+                    xm = xw_ms[0]
+                    xp = xw_ps[0]
+                    for j in range_constexpr(1, xw_epx):
+                        take = xw_ps[j] <= xu
+                        xs = take.select(xw_starts[j], xs)
+                        xm = take.select(xw_ms[j], xm)
+                        xp = take.select(xw_ps[j], xp)
+                    xv = xu - xp
+                    xg_n = (xm + fx.Int32(_G2_XW_GM - 1)) // fx.Int32(_G2_XW_GM)
+                    xg_n = (xg_n > fx.Int32(0)).select(xg_n, fx.Int32(1))
+                    xq = xm // xg_n
+                    xq = (xq > fx.Int32(0)).select(xq, fx.Int32(1))
+                    xrem = xm - xq * xg_n
+                    xrem = (xrem > fx.Int32(0)).select(xrem, fx.Int32(0))
+                    xb = xv // num_n_blocks
+                    x_big = xrem * (xq + fx.Int32(1))
+                    xg = (xb < x_big).select(xb // (xq + fx.Int32(1)), xrem + (xb - x_big) // xq)
+                    x_lo = (xg < xrem).select(xg, xrem)
+                    xbg = xg * xq + x_lo
+                    xsz = (xg < xrem).select(xq + fx.Int32(1), xq)
+                    xwv = xv - xbg * num_n_blocks
+                    xn = xwv // xsz
+                    xim = xwv - xn * xsz
+                    if const_expr(_G2_XW_INTERLEAVE):
+                        xmb = xs + xg + xim * xg_n
+                    else:
+                        xmb = xs + xbg + xim
+                    m_block = xw_on.select(xmb, m_block)
+                    n_block_u = xw_on.select(xn, n_block_u)
                 if active:
                     unit_bx = m_block * num_n_blocks + n_block_u
                     fx.barrier()
@@ -1358,7 +1444,7 @@ def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cu
         deferred_scatter=int(i32_inter) == int(inter_dim),
         group_partial=bool(group_partial),
         group_min_k=int(group_min_k),
-        group_fused=bool(group_fused),
+        group_fused=int(group_fused),
     )
     max_m_blocks = (row_capacity + BM - 1) // BM
     grid_blocks = launch_cu_num if persist else max_m_blocks
@@ -1400,7 +1486,7 @@ def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, ar
         deferred_scatter=int(i32_inter) == int(inter_dim),
         group_partial=bool(group_partial),
         group_min_k=int(group_min_k),
-        group_fused=bool(group_fused),
+        group_fused=int(group_fused),
     )
     max_m_blocks = (row_capacity + BM - 1) // BM
     grid_blocks = launch_cu_num if persist else max_m_blocks

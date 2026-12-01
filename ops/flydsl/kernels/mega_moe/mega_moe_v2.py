@@ -43,7 +43,7 @@ from .mega_moe_config import (
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
-from .mega_moe_stage2 import _G2_FUSED_GROUP_SEND, run_group_send
+from .mega_moe_stage2 import _G2_FUSED_GROUP_SEND, G2_GROUP_FUSED_XW, run_group_send
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
 from .quant import per_1x32_mx_quant
 from .weights import (
@@ -153,6 +153,9 @@ _GROUP_COMBINE_PATCH = (
 # at small M the extra partial traffic costs more than it saves. run_tokens is the per-rank launch size, which
 # every rank shares (stage 2 on the owner and the combine on the home must agree on the threshold).
 _GROUP_MIN_K2_ABOVE_TOKENS = 8192
+# Stage 2 expert-affinity walk (fused group send only) for launches up to this many tokens per rank: measured
+# -3% at t16896; at t32768 it (and its temporal B loads) is no faster than the round-major walk, so that keeps it.
+_G2_XW_MAX_TOKENS = 24576
 
 
 def _group_fused_min_k(run_tokens):
@@ -1553,7 +1556,7 @@ class MegaMoEV2:
             arg_partial=self._g2_partial.data_ptr() if group else 0,
             group_partial=bool(group),
             group_min_k=int(group_min_k),
-            group_fused=bool(group_fused),
+            group_fused=int(group_fused),
             **self._g2_invariants_by_quant[config.p2p_quant],
         )
 
@@ -1767,7 +1770,7 @@ class MegaMoEV2:
             scatter_vec=int(scatter_vec),
             group=want_group,
             group_min_k=min_k,
-            group_fused=fused,
+            group_fused=(G2_GROUP_FUSED_XW if fused and int(run_tokens) <= _G2_XW_MAX_TOKENS else int(fused)),
         )
         group, fused = bool(want_group and group[0]), bool(want_group and group[1])
         self._g2_active_block_m = stage2.block_m
