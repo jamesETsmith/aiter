@@ -669,8 +669,23 @@ G2_GROUP_FUSED_XW = 2
 # NT B loads evict the shared panels, -1.0%); GM 8 / 18 / 24 and interleave off (+1% / +4%) are worse.
 _G2_XW_WALK = True
 _G2_XW_GM = 12
+# group_fused value selecting the expert-affinity walk with _G2_XW_GM_WIDE m-blocks per group (the largest
+# launches, ~33 m-blocks per expert: 2 groups per expert). Measured at t32768 vs the round-major walk (9.23 ms):
+# GM 18 -1.5%; GM 12 / 15 no gain, GM 22 / 26 -1.0%, GM 6 / 36 no gain.
+G2_GROUP_FUSED_XW_WIDE = 3
+_G2_XW_GM_WIDE = 18
 _G2_XW_INTERLEAVE = True
 _G2_XW_NT = False
+# Expert-affinity walk with dynamic per-XCD claiming: the persistent workers claim their next unit from an atomic
+# head of the XCD they run on (hw XCC id), stealing from the other heads once it is exhausted, instead of the
+# static stride local + it * 32 that assumes bx % 8 placement and lockstep progress. The heads (and a done
+# counter that lets the last worker reset them) live past the fused group send counters in arg_partial.
+# Measured (interleaved A/B vs the static walks): t16896 -3.0%, t32768 -1.9%; with claiming, XW GM 8/12, 16/24 and
+# 20/33 are flat. _G2_XCD_DYN: the same claiming on the small-M XCD-grouped walk (owner-group kernels): t4224 -2.5%
+# (XCD GM 8 vs 32 flat).
+_G2_XW_DYN = True
+_G2_XCD_DYN = True
+G2_SCHED_BYTES = 1024
 # 8 waves (2 per SIMD, 64 accumulator columns each) for the BM64 x BN512 tile: a second resident wave per SIMD
 # issues MFMAs while the other waits on vmcnt.
 _G2_NW8 = True
@@ -690,7 +705,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
 # fmt: on
     """Compile fused GEMM2 and weighted cross-rank P2P scatter.
 
-    ``group_fused``: 0 off, 1 fused group-sum send, G2_GROUP_FUSED_XW fused send with the expert-affinity walk.
+    ``group_fused``: 0 off, 1 fused group-sum send, G2_GROUP_FUSED_XW fused send with the expert-affinity walk,
+    G2_GROUP_FUSED_XW_WIDE the same walk with _G2_XW_GM_WIDE m-block groups.
 
     ``deferred_scatter`` (requires the runtime contraction dim to equal ``inter_dim``): issue each unit's peer
     stores during the next unit's K-loop where the configuration allows it.
@@ -797,15 +813,37 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     if fused_gs:
         assert (npes - 1) * max_tok * _num_nb * 64 < (1 << 31) and _num_nb <= 16
     stash_off0 = a_end_row * BN * 4
-    xw_walk = bool(fused_gs and group_fused == G2_GROUP_FUSED_XW and _G2_ROUND_MAJOR_WALK and _G2_XW_WALK
+    xw_walk = bool(fused_gs and group_fused in (G2_GROUP_FUSED_XW, G2_GROUP_FUSED_XW_WIDE)
+                   and _G2_ROUND_MAJOR_WALK and _G2_XW_WALK
                    and xcd_sched and skew_cu > 0
                    and SBM % BM == 0 and experts >= 1)
     xw_epx = -(-experts // _G2_NUM_XCD)
+    xw_gm = _G2_XW_GM_WIDE if group_fused == G2_GROUP_FUSED_XW_WIDE else _G2_XW_GM
+    xw_dyn = bool(xw_walk and _G2_XW_DYN)
+    # Claim heads at 64 B stride (8 XCDs) and the done counter at +512, after the (npes-1) * max_tok * 16
+    # chunk counters (host: MegaMoEV2._g2_partial tail).
+    _sched_off = _cnt_off + 4 * (npes - 1) * max_tok * 16
+    xw_xs = xw_epx + 1
+    xw_tab_off = lds_cmap_off
+    if xw_dyn:
+        # LDS: per-XCD expert start / m-block count / unit prefix tables (8 x xw_xs each) and 2 claim slots.
+        lds_bytes = xw_tab_off + (3 * _G2_NUM_XCD * xw_xs + 2) * 4
+        if lds_bytes > 160 * 1024:
+            raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
+    xd_slot_off = xw_tab_off + 3 * _G2_NUM_XCD * xw_xs * 4
     # Padding compaction on the XCD walk: small launches only (the fused group send is selected above them and
     # its kernels take the large-M walks, where the per-WG map build would be pure overhead).
     xcd_compact = bool(xcd_sched and _G2_XCD_COMPACT and SBM % BM == 0 and not fused_gs)
     if xcd_compact:
         lds_bytes = lds_cmap_off + (xcd_cmap_entries + 1) * 4
+        if lds_bytes > 160 * 1024:
+            raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
+    # Small-M XCD-grouped walk with dynamic per-XCD claiming (head h serves chunk h); the heads live in arg_partial,
+    # which only the owner-group variants receive.
+    xc_dyn = bool(xcd_sched and group and not xw_walk and _G2_XCD_DYN and xcd_chunks == _G2_NUM_XCD)
+    if xc_dyn:
+        xd_slot_off = -(-lds_bytes // 16) * 16
+        lds_bytes = xd_slot_off + 2 * 4
         if lds_bytes > 160 * 1024:
             raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     if xw_walk:
@@ -833,7 +871,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + (f"_grp1mk{group_min_k}" if group else "")
         + ("_gsf1sp1" if fused_gs else "")
         + ("_rmw1" if fused_gs and _G2_ROUND_MAJOR_WALK else "")
-        + (f"_xw{_G2_XW_GM}i{int(_G2_XW_INTERLEAVE)}nt{int(use_nt)}pc1" if xw_walk else "")
+        + (f"_xw{xw_gm}i{int(_G2_XW_INTERLEAVE)}nt{int(use_nt)}pc1" if xw_walk else "")
+        + ("_dc1" if xw_dyn else "")
+        + ("_xdc1" if xc_dyn else "")
         + (f"_nw{NW}" if NW != 4 else "")
     )
 
@@ -1248,8 +1288,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             active = m_slot < active_cu
             if const_expr(xcd_sched):
                 # Small-M XCD-grouped walk: only WGs bx < cu_num participate.
-                # WG bx is assumed to land on XCD bx % NUM_XCD (placement only
-                # affects speed); each XCD owns a contiguous m-block range and
+                # Static: WG bx is assumed to land on XCD bx % NUM_XCD (placement
+                # only affects speed); with xc_dyn the workers claim units from
+                # the head of the chunk of the XCD they run on (stealing at the
+                # tail). Each XCD owns a contiguous m-block range and
                 # walks it in groups of xcd_gm m-blocks x all n-blocks, m-inner,
                 # so the WGs resident on one XCD share a B panel in its L2.
                 bx_s = fx.Int32(bx_i32)
@@ -1316,6 +1358,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 use_xcd = (total_m_blocks <= fx.Int32(xcd_max_mblocks)) & not_skewed
                 n_iters = use_xcd.select(xcd_iters, n_iters)
                 active = use_xcd | active
+                if const_expr(xc_dyn):
+                    n_iters = use_xcd.select(fx.Int32(0), n_iters)
+                    xd_on = use_xcd & (bx_s < fx.Int32(cu_num))
             # The n-block WGs of one m-slot walk its contiguous range cyclically from evenly spread starts. Rows of
             # an expert are grouped by source rank, so in lockstep all of them would scatter to the same peer link
             # at once; staggered, the slot's stores spread over the links.
@@ -1340,62 +1385,126 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 n_iters = band_on.select(b_lp, n_iters)
                 active = band_on | active
             if const_expr(xw_walk):
-                # Expert-affinity walk: XCD x = bx % 8 owns local experts x, x+8, ...; its workers bx // 8 take
-                # units local, local + W, ... of the XCD's unit sequence (expert-major, m-group, n, m-inner).
+                # Expert-affinity walk: XCD x owns local experts x, x+8, ...; its units are ordered expert-major,
+                # m-group, n, m-inner. Static: worker bx // 8 of XCD bx % 8 takes units local, local + W, ...
+                # Dynamic (xw_dyn): workers claim units from the head of the XCD they run on.
                 xw_r = SBM // BM
                 xw_w = cu_num // _G2_NUM_XCD
                 ete_buf = ptr_buf_tensor(arg_expert_tile_end, fx.Int32)
                 bx_x = fx.Int32(bx_i32)
-                xw_x = bx_x % fx.Int32(_G2_NUM_XCD)
-                xw_local = bx_x // fx.Int32(_G2_NUM_XCD)
                 ete_last = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[fx.Int32(experts - 1)]))
-                xw_starts, xw_ms, xw_ps = [], [], []
-                xw_p = fx.Int32(0)
-                for j in range_constexpr(xw_epx):
-                    e_j = xw_x + fx.Int32(_G2_NUM_XCD * j)
-                    e_ok = e_j < fx.Int32(experts)
-                    e_s = e_ok.select(e_j, fx.Int32(experts - 1))
-                    e_p = (e_s > fx.Int32(0)).select(e_s - fx.Int32(1), fx.Int32(0))
-                    end_j = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[e_s])) * fx.Int32(xw_r)
-                    beg_raw = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[e_p])) * fx.Int32(xw_r)
-                    beg_j = (e_s > fx.Int32(0)).select(beg_raw, fx.Int32(0))
-                    m_raw = end_j - beg_j
-                    m_j = (e_ok & (m_raw > fx.Int32(0))).select(m_raw, fx.Int32(0))
-                    # Padding compaction: an expert's padding sits at its sorted tail, so its last m-block is
-                    # all padding iff that block's first row is padding; such a block is not walked.
-                    lb_row = (end_j - fx.Int32(1)) * fx.Int32(BM)
-                    lb_row = (m_j > fx.Int32(0)).select(lb_row, fx.Int32(0))
-                    lb_trb = fx.Int32(rocdl.readfirstlane(T.i32, trb_buf[lb_row // fx.Int32(SBM)]))
-                    lb_p = fx.Int32(rocdl.readfirstlane(
-                        T.i32, stids_buf[lb_trb + (lb_row - (lb_row // fx.Int32(SBM)) * fx.Int32(SBM))]))
-                    lb_t = lb_p & fx.Int32(0x00FFFFFF)
-                    lb_pad = (lb_t >= fx.Int32(min(_recv_cap, npes << log2_max_tok))) & (m_j > fx.Int32(0))
-                    m_j = lb_pad.select(m_j - fx.Int32(1), m_j)
-                    xw_starts.append(beg_j)
-                    xw_ms.append(m_j)
-                    xw_ps.append(xw_p)
-                    xw_p = xw_p + m_j * num_n_blocks
-                xw_u_rem = xw_p - xw_local
-                xw_u_rem = (xw_u_rem > fx.Int32(0)).select(xw_u_rem, fx.Int32(0))
-                xw_u_rem = (bx_x < fx.Int32(cu_num)).select(xw_u_rem, fx.Int32(0))
-                xw_iters = (xw_u_rem + fx.Int32(xw_w - 1)) // fx.Int32(xw_w)
                 xw_on = band_on & (ete_last * fx.Int32(xw_r) == total_m_blocks)
-                n_iters = xw_on.select(xw_iters, n_iters)
+                if const_expr(not xw_dyn):
+                    xw_x = bx_x % fx.Int32(_G2_NUM_XCD)
+                    xw_local = bx_x // fx.Int32(_G2_NUM_XCD)
+                    xw_starts, xw_ms, xw_ps = [], [], []
+                    xw_p = fx.Int32(0)
+                    for j in range_constexpr(xw_epx):
+                        e_j = xw_x + fx.Int32(_G2_NUM_XCD * j)
+                        e_ok = e_j < fx.Int32(experts)
+                        e_s = e_ok.select(e_j, fx.Int32(experts - 1))
+                        e_p = (e_s > fx.Int32(0)).select(e_s - fx.Int32(1), fx.Int32(0))
+                        end_j = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[e_s])) * fx.Int32(xw_r)
+                        beg_raw = fx.Int32(rocdl.readfirstlane(T.i32, ete_buf[e_p])) * fx.Int32(xw_r)
+                        beg_j = (e_s > fx.Int32(0)).select(beg_raw, fx.Int32(0))
+                        m_raw = end_j - beg_j
+                        m_j = (e_ok & (m_raw > fx.Int32(0))).select(m_raw, fx.Int32(0))
+                        # Padding compaction: an expert's padding sits at its sorted tail, so its last m-block is
+                        # all padding iff that block's first row is padding; such a block is not walked.
+                        lb_row = (end_j - fx.Int32(1)) * fx.Int32(BM)
+                        lb_row = (m_j > fx.Int32(0)).select(lb_row, fx.Int32(0))
+                        lb_trb = fx.Int32(rocdl.readfirstlane(T.i32, trb_buf[lb_row // fx.Int32(SBM)]))
+                        lb_p = fx.Int32(rocdl.readfirstlane(
+                            T.i32, stids_buf[lb_trb + (lb_row - (lb_row // fx.Int32(SBM)) * fx.Int32(SBM))]))
+                        lb_t = lb_p & fx.Int32(0x00FFFFFF)
+                        lb_pad = (lb_t >= fx.Int32(min(_recv_cap, npes << log2_max_tok))) & (m_j > fx.Int32(0))
+                        m_j = lb_pad.select(m_j - fx.Int32(1), m_j)
+                        xw_starts.append(beg_j)
+                        xw_ms.append(m_j)
+                        xw_ps.append(xw_p)
+                        xw_p = xw_p + m_j * num_n_blocks
+                    xw_u_rem = xw_p - xw_local
+                    xw_u_rem = (xw_u_rem > fx.Int32(0)).select(xw_u_rem, fx.Int32(0))
+                    xw_u_rem = (bx_x < fx.Int32(cu_num)).select(xw_u_rem, fx.Int32(0))
+                    xw_iters = (xw_u_rem + fx.Int32(xw_w - 1)) // fx.Int32(xw_w)
+                    n_iters = xw_on.select(xw_iters, n_iters)
+                else:
+                    # All 8 XCD tables in LDS (entry x * xw_xs + j = local expert x + 8 j; prefix entry xw_epx =
+                    # the XCD's unit total), built by wave 0 one expert per lane.
+                    xtab_s = _LdsTable(lds_base_i32, xw_tab_off, T.i32, 4)
+                    xtab_m = _LdsTable(lds_base_i32, xw_tab_off + _G2_NUM_XCD * xw_xs * 4, T.i32, 4)
+                    xtab_p = _LdsTable(lds_base_i32, xw_tab_off + 2 * _G2_NUM_XCD * xw_xs * 4, T.i32, 4)
+                    if wave == fx.Int32(0):
+                        for cc in range_constexpr(-(-(_G2_NUM_XCD * xw_epx) // 64)):
+                            xe = fx.Int32(cc * 64) + lane
+                            xe_in = xe < fx.Int32(_G2_NUM_XCD * xw_epx)
+                            xe_ok = xe < fx.Int32(experts)
+                            xe_s = xe_ok.select(xe, fx.Int32(experts - 1))
+                            xe_p = (xe_s > fx.Int32(0)).select(xe_s - fx.Int32(1), fx.Int32(0))
+                            xend = ete_buf[xe_s] * fx.Int32(xw_r)
+                            xbeg = (xe_s > fx.Int32(0)).select(ete_buf[xe_p] * fx.Int32(xw_r), fx.Int32(0))
+                            xmr = xend - xbeg
+                            xmm = (xe_ok & (xmr > fx.Int32(0))).select(xmr, fx.Int32(0))
+                            xlb = (xmm > fx.Int32(0)).select((xend - fx.Int32(1)) * fx.Int32(BM), fx.Int32(0))
+                            xlb_sb = xlb // fx.Int32(SBM)
+                            xlb_p = stids_buf[trb_buf[xlb_sb] + (xlb - xlb_sb * fx.Int32(SBM))]
+                            xlb_t = xlb_p & fx.Int32(0x00FFFFFF)
+                            xlb_pad = (xlb_t >= fx.Int32(min(_recv_cap, npes << log2_max_tok))) & (xmm > fx.Int32(0))
+                            xmm = xlb_pad.select(xmm - fx.Int32(1), xmm)
+                            xidx = (xe % fx.Int32(_G2_NUM_XCD)) * fx.Int32(xw_xs) + xe // fx.Int32(_G2_NUM_XCD)
+                            if xe_in:
+                                fx.ptr_store(xbeg, xtab_s + xidx)
+                                fx.ptr_store(xmm, xtab_m + xidx)
+                    fx.barrier()
+                    if tx_i32 < fx.Int32(_G2_NUM_XCD):
+                        xrun = fx.Int32(0)
+                        xtb = tx_i32 * fx.Int32(xw_xs)
+                        for j in range_constexpr(xw_epx):
+                            fx.ptr_store(xrun, xtab_p + (xtb + fx.Int32(j)))
+                            xrun = xrun + xtab_m[xtb + fx.Int32(j)] * num_n_blocks
+                        fx.ptr_store(xrun, xtab_p + (xtb + fx.Int32(xw_epx)))
+                    # (published by the first loop-top barrier, which precedes every table read)
+                    n_iters = xw_on.select(fx.Int32(0), n_iters)
+                    xd_on = xw_on & (bx_x < fx.Int32(cu_num))
                 active = xw_on | active
-            for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
-                strided_m = m_slot + fx.Int32(_it) * active_cu
-                c_idx = fx.Int32(_it) + rot
+
+            def xw_unit(xs, xm, xu_rel):
+                # Unit xu_rel of an expert starting at m-block xs with xm m-blocks -> (m_block, n_block).
+                xg_n = (xm + fx.Int32(xw_gm - 1)) // fx.Int32(xw_gm)
+                xg_n = (xg_n > fx.Int32(0)).select(xg_n, fx.Int32(1))
+                xq = xm // xg_n
+                xq = (xq > fx.Int32(0)).select(xq, fx.Int32(1))
+                xrem = xm - xq * xg_n
+                xrem = (xrem > fx.Int32(0)).select(xrem, fx.Int32(0))
+                xb = xu_rel // num_n_blocks
+                x_big = xrem * (xq + fx.Int32(1))
+                xg = (xb < x_big).select(xb // (xq + fx.Int32(1)), xrem + (xb - x_big) // xq)
+                x_lo = (xg < xrem).select(xg, xrem)
+                xbg = xg * xq + x_lo
+                xsz = (xg < xrem).select(xq + fx.Int32(1), xq)
+                xwv = xu_rel - xbg * num_n_blocks
+                xn = xwv // xsz
+                xim = xwv - xn * xsz
+                if const_expr(_G2_XW_INTERLEAVE):
+                    xmb = xs + xg + xim * xg_n
+                else:
+                    xmb = xs + xbg + xim
+                return xmb, xn
+
+            def static_unit(it_i):
+                strided_m = m_slot + it_i * active_cu
+                c_idx = it_i + rot
                 c_idx = (c_idx >= c_iters_safe).select(c_idx - c_iters_safe, c_idx)
                 contiguous_m = m_tile0 + c_idx
                 m_block = skewed.select(strided_m, contiguous_m)
                 if const_expr(band_walk):
-                    b_j = b_base + fx.Int32(_it) * b_kg
+                    b_j = b_base + it_i * b_kg
                     b_jr = b_j + b_rot
                     b_m = (b_jr >= total_m_blocks).select(b_jr - total_m_blocks, b_jr)
                     m_block = band_on.select((b_j < total_m_blocks).select(b_m, total_m_blocks), m_block)
                 n_block_u = n_block
                 if const_expr(xcd_sched):
-                    u = local + fx.Int32(_it) * fx.Int32(xcd_workers)
+                    u = local + it_i * fx.Int32(xcd_workers)
                     grp = u // group_units
                     r = u - grp * group_units
                     m0 = m_lo + grp * fx.Int32(xcd_gm)
@@ -1410,8 +1519,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         x_m = cm_on.select(x_ok.select(x_mm, total_m_blocks), x_m)
                     m_block = use_xcd.select(x_m, m_block)
                     n_block_u = use_xcd.select(x_n, n_block)
-                if const_expr(xw_walk):
-                    xu = xw_local + fx.Int32(_it) * fx.Int32(xw_w)
+                if const_expr(xw_walk and not xw_dyn):
+                    xu = xw_local + it_i * fx.Int32(xw_w)
                     xs = xw_starts[0]
                     xm = xw_ms[0]
                     xp = xw_ps[0]
@@ -1420,33 +1529,101 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         xs = take.select(xw_starts[j], xs)
                         xm = take.select(xw_ms[j], xm)
                         xp = take.select(xw_ps[j], xp)
-                    xv = xu - xp
-                    xg_n = (xm + fx.Int32(_G2_XW_GM - 1)) // fx.Int32(_G2_XW_GM)
-                    xg_n = (xg_n > fx.Int32(0)).select(xg_n, fx.Int32(1))
-                    xq = xm // xg_n
-                    xq = (xq > fx.Int32(0)).select(xq, fx.Int32(1))
-                    xrem = xm - xq * xg_n
-                    xrem = (xrem > fx.Int32(0)).select(xrem, fx.Int32(0))
-                    xb = xv // num_n_blocks
-                    x_big = xrem * (xq + fx.Int32(1))
-                    xg = (xb < x_big).select(xb // (xq + fx.Int32(1)), xrem + (xb - x_big) // xq)
-                    x_lo = (xg < xrem).select(xg, xrem)
-                    xbg = xg * xq + x_lo
-                    xsz = (xg < xrem).select(xq + fx.Int32(1), xq)
-                    xwv = xv - xbg * num_n_blocks
-                    xn = xwv // xsz
-                    xim = xwv - xn * xsz
-                    if const_expr(_G2_XW_INTERLEAVE):
-                        xmb = xs + xg + xim * xg_n
-                    else:
-                        xmb = xs + xbg + xim
+                    xmb, xn = xw_unit(xs, xm, xu - xp)
                     m_block = xw_on.select(xmb, m_block)
                     n_block_u = xw_on.select(xn, n_block_u)
-                if active:
-                    unit_bx = m_block * num_n_blocks + n_block_u
+                return m_block, n_block_u
+
+            if const_expr(xw_dyn or xc_dyn):
+                xslot = _LdsTable(lds_base_i32, xd_slot_off, T.i32, 4)
+                xd_x = comm_ops.hw_xcc_id() & fx.Int32(_G2_NUM_XCD - 1)
+                xd_head = arg_partial + fx.Int64(_sched_off)
+                xd_sent = total_m_blocks * num_n_blocks
+
+                def xd_decode_xcd(xd_h, xd_j):
+                    # Unit xd_j of chunk xd_h of the XCD-grouped walk -> flat unit, or the sentinel.
+                    h_lo_raw = xd_h * m_per_chunk
+                    h_lo = (h_lo_raw < xcd_total).select(h_lo_raw, xcd_total)
+                    h_hi_raw = h_lo + m_per_chunk
+                    h_hi = (h_hi_raw < xcd_total).select(h_hi_raw, xcd_total)
+                    h_ok = xd_j < (h_hi - h_lo) * num_n_blocks
+                    grp = xd_j // group_units
+                    r = xd_j - grp * group_units
+                    m0 = h_lo + grp * fx.Int32(xcd_gm)
+                    g_left = h_hi - m0
+                    ge = (g_left < fx.Int32(xcd_gm)).select(g_left, fx.Int32(xcd_gm))
+                    ge = (ge > fx.Int32(0)).select(ge, fx.Int32(1))
+                    x_n = r // ge
+                    x_m = m0 + (r - x_n * ge)
+                    if const_expr(xcd_compact):
+                        x_ok = h_ok & cm_on & (x_m < xcd_total)
+                        x_mm = cmap[x_ok.select(x_m, fx.Int32(0))]
+                        x_m = cm_on.select(x_ok.select(x_mm, total_m_blocks), x_m)
+                    return h_ok.select(x_m * num_n_blocks + x_n, xd_sent)
+
+                def xd_decode(xd_h, xd_j):
+                    # Unit xd_j of head xd_h -> flat unit (m_block * num_n_blocks + n_block), or the sentinel.
+                    xtb = xd_h * fx.Int32(xw_xs)
+                    xjj = fx.Int32(0)
+                    for j in range_constexpr(1, xw_epx):
+                        xjj = xjj + (xtab_p[xtb + fx.Int32(j)] <= xd_j).select(fx.Int32(1), fx.Int32(0))
+                    xs = xtab_s[xtb + xjj]
+                    xm = xtab_m[xtb + xjj]
+                    xp = xtab_p[xtb + xjj]
+                    xtot = xtab_p[xtb + fx.Int32(xw_epx)]
+                    xmb, xn = xw_unit(xs, xm, xd_j - xp)
+                    return (xd_j < xtot).select(xmb * num_n_blocks + xn, xd_sent)
+
+                def xd_claim(xd_par):
+                    # tid 0: claim from this XCD's head, then steal from the others; publish to slot xd_par.
+                    xd_flat = xd_sent
+                    for xi in range_constexpr(_G2_NUM_XCD):
+                        if xd_flat == xd_sent:
+                            xd_h = (xd_x + fx.Int32(xi)) & fx.Int32(_G2_NUM_XCD - 1)
+                            xd_j = fx.Int32(comm_ops.atomic_add_agent(xd_head + fx.Int64(xd_h) * 64, fx.Int32(1)))
+                            if const_expr(xc_dyn):
+                                xd_flat = xd_decode_xcd(xd_h, xd_j)
+                            else:
+                                xd_flat = xd_decode(xd_h, xd_j)
+                    fx.ptr_store(xd_flat, xslot + xd_par)
+
+                def xd_reset():
+                    # Last worker out returns every head and the done counter to zero (all claims have returned).
+                    xd_old = fx.Int32(comm_ops.atomic_add_agent(xd_head + fx.Int64(512), fx.Int32(1)))
+                    if xd_old == fx.Int32(cu_num - 1):
+                        for xi in range_constexpr(_G2_NUM_XCD):
+                            xd_v = fx.Int32(comm_ops.atomic_add_agent(xd_head + fx.Int64(xi * 64), fx.Int32(0)))
+                            comm_ops.atomic_add_agent(xd_head + fx.Int64(xi * 64), fx.Int32(0) - xd_v)
+                        comm_ops.atomic_add_agent(xd_head + fx.Int64(512), fx.Int32(-cu_num))
+
+                xd_it = fx.Int32(0)
+                xd_go = xd_on | (n_iters > fx.Int32(0))
+                while xd_go:
+                    xd_par = xd_it & fx.Int32(1)
+                    if tx_i32 == fx.Int32(0):
+                        if xd_on:
+                            xd_claim(xd_par)
+                    s_m, s_n = static_unit(xd_it)
                     fx.barrier()
-                    if m_block < total_m_blocks:
-                        run_unskipped_unit(unit_bx, m_block)
+                    xd_f = fx.Int32(rocdl.readfirstlane(T.i32, xslot[xd_par]))
+                    xd_f = xd_on.select(xd_f, s_m * num_n_blocks + s_n)
+                    xd_m = xd_f // num_n_blocks
+                    if active:
+                        if xd_m < total_m_blocks:
+                            run_unskipped_unit(xd_f, xd_m)
+                    xd_it = xd_it + fx.Int32(1)
+                    xd_go = xd_on.select(xd_m < total_m_blocks, xd_it < n_iters)
+                if tx_i32 == fx.Int32(0):
+                    if xd_on:
+                        xd_reset()
+            else:
+                for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
+                    m_block, n_block_u = static_unit(fx.Int32(_it))
+                    if active:
+                        unit_bx = m_block * num_n_blocks + n_block_u
+                        fx.barrier()
+                        if m_block < total_m_blocks:
+                            run_unskipped_unit(unit_bx, m_block)
         else:
             m_slot = bx_i32 // num_n_blocks
             n_block = bx_i32 - m_slot * num_n_blocks
