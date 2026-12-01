@@ -272,10 +272,9 @@ def compile_mega_moe_stage1(
     # their dispatch payload completes (the ready-tile queue) instead of the
     # static 4-shard m order.  Measured -1.2% (16K) / -1.6% (32K) forward; the
     # ~3-tile-per-expert 4K bucket keeps the shard order (+0.3% with the queue).
-    READY_ORDER_MIN_M_TILES = (
-        512 if compact_dispatch and int(experts_per_rank) in (96, 97)
-        and model_dim == 5120 and inter_dim == 2304 else 0
-    )
+    # Superseded by the XCD-affine expert claim of the static path (W1/A reuse
+    # in the per-XCD L2), so large M no longer forces the ready-tile queue.
+    READY_ORDER_MIN_M_TILES = 0
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -298,6 +297,7 @@ def compile_mega_moe_stage1(
         f"{'_kp2' if PAIR_K else ''}"
         f"{'_ac32' if NARROW_FINAL_A else ''}"
         f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
+        f"{'_xae' if compact_dispatch else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -585,6 +585,12 @@ def compile_mega_moe_stage1(
                 use_ready_order = use_ready_order | (
                     num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
                 )
+            tile_end_rsrc = ptr_buf_tensor(
+                _disp_ptr(DispatchSlot.EXPERT_TILE_END), fx.Int32
+            )
+            xa_stride = (max_expert_tiles > fx.Int32(0)).select(
+                max_expert_tiles, fx.Int32(1)
+            ) * fx.Int32(N_TILES)
 
         def _wait_tile_payload(flat):
             tile_index = flat // fx.Int32(N_TILES)
@@ -647,17 +653,51 @@ def compile_mega_moe_stage1(
                             )
                         )
                     else:
-                        local_work = fx.Int32(
-                            comm_ops.atomic_add_agent(
-                                a_work_head
-                                + fx.Int64(work_shard) * 64,
-                                fx.Int32(work_batch),
-                            )
-                        )
-                        first_work = (
-                            work_shard
-                            + local_work * fx.Int32(WORK_SHARDS)
-                        )
+                        # XCD-affine claim: local expert e belongs to XCD e % 8
+                        # (one head per XCD, 64 B apart; prepare zeroes all 8).
+                        # Head h hands out expert slots of xa_stride units; in a
+                        # slot the units go n-slice-major, m-tile fastest, so the
+                        # CTAs of one XCD share each W1 panel and A tile in its
+                        # L2.  A drained head makes the CTA steal round-robin.
+                        # total_work + 1 marks a slot hole (the expert has fewer
+                        # tiles than the stride): claim again.
+                        xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                        first_work = total_work
+                        found = fx.Int32(0) == fx.Int32(1)
+                        for step in range_constexpr(8):
+                            if not found:
+                                head = (xcd + fx.Int32(step)) & fx.Int32(7)
+                                local_unit = fx.Int32(
+                                    comm_ops.atomic_add_agent(
+                                        a_work_head + fx.Int64(head) * 64,
+                                        fx.Int32(1),
+                                    )
+                                )
+                                slot_j = local_unit // xa_stride
+                                slot_r = local_unit - slot_j * xa_stride
+                                expert = head + slot_j * fx.Int32(8)
+                                live = expert < fx.Int32(fz_epr)
+                                safe_e = live.select(expert, fx.Int32(0))
+                                t_end = tile_end_rsrc[safe_e]
+                                prev_e = (safe_e > fx.Int32(0)).select(
+                                    safe_e - fx.Int32(1), fx.Int32(0)
+                                )
+                                t_beg = (safe_e > fx.Int32(0)).select(
+                                    tile_end_rsrc[prev_e], fx.Int32(0)
+                                )
+                                e_tiles = t_end - t_beg
+                                ok = live & (slot_r < e_tiles * fx.Int32(N_TILES))
+                                g_div = (e_tiles > fx.Int32(0)).select(
+                                    e_tiles, fx.Int32(1)
+                                )
+                                n_slice = slot_r // g_div
+                                m_in = slot_r - n_slice * g_div
+                                unit = (t_beg + m_in) * fx.Int32(N_TILES) + n_slice
+                                first_work = ok.select(
+                                    unit,
+                                    live.select(total_work + fx.Int32(1), total_work),
+                                )
+                                found = live
                 else:
                     local_work = fx.Int32(
                         comm_ops.atomic_add_agent(
@@ -708,7 +748,9 @@ def compile_mega_moe_stage1(
                 if use_ready_order:
                     comm_ops.fence_system_acquire()
             _run_work_batch(first_work, scheduled_first)
-            consumer_active = first_work < total_work
+            consumer_active = (first_work < total_work) | (
+                first_work == total_work + fx.Int32(1)
+            )
 
     spec = _Stage1KernelSpec(
         kernel, launch_grid_x, TOTAL_THREADS, waves_per_eu_hint
