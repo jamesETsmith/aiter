@@ -2594,6 +2594,46 @@ def _inv_rope(x, cs_row, ROPE_DIM: gl.constexpr):
 
 
 @gluon.jit
+def _epilogue_store_pre(
+    x,
+    out_ptr,
+    out_stride0,
+    out_stride1,
+    row,
+    num_heads,
+    work_l: gl.constexpr,
+    cs_row,
+    scale_ptr,
+    scale_stride0,
+    INV_ROPE: gl.constexpr,
+    OUT_MXFP8: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    STORE_CACHE: gl.constexpr = "",
+):
+    """_epilogue_store for the persistent walk: the row's cos | sin pointer
+    comes in resolved (its position was loaded tokens ahead)."""
+    M: gl.constexpr = x.shape[0]
+    D: gl.constexpr = x.shape[1]
+    x = gl.convert_layout(x.to(gl.bfloat16), work_l).to(gl.float32)
+    if INV_ROPE:
+        x = _inv_rope(x, cs_row, ROPE_DIM)
+    if OUT_MXFP8:
+        x = _mxfp8(
+            x, scale_ptr + row.to(gl.int64) * scale_stride0, 0, num_heads, STORE_CACHE
+        )
+    hs = gl.arange(0, M, layout=gl.SliceLayout(1, x.type.layout))
+    ds = gl.arange(0, D, layout=gl.SliceLayout(0, x.type.layout))
+    row_ptr = out_ptr + row.to(gl.int64) * out_stride0
+    gl.amd.cdna4.buffer_store(
+        x.to(out_ptr.dtype.element_ty),
+        ptr=row_ptr,
+        offsets=(hs[:, None] * out_stride1 + ds[None, :]).to(gl.int32),
+        mask=(hs < num_heads)[:, None],
+        cache=STORE_CACHE,
+    )
+
+
+@gluon.jit
 def _mxfp8(x, scale_ptr, h0, num_heads, STORE_CACHE: gl.constexpr = ""):
     """MXFP8 of x [M, D] f32, heads h0 onwards of one row: one E8M0 byte per 32
     lanes, stored to scale_ptr [H, D // 32]. Returns the values to store as e4m3."""
@@ -3045,6 +3085,28 @@ def _sparse_mla(
         n_main_len = gl.load(main_indptr_ptr + p_tok0 + 1) - n_main_start
         n_extra_start = gl.load(extra_indptr_ptr + p_tok0)
         n_extra_len = gl.load(extra_indptr_ptr + p_tok0 + 1) - n_extra_start
+        # The sink is per head and token-invariant: one load per program.
+        if HAS_SINK:
+            p_sink = (
+                gl.amd.cdna4.buffer_load(
+                    ptr=attn_sink_ptr,
+                    offsets=p_offs_m_pv,
+                    mask=p_head_mask_pv,
+                    other=float("-inf"),
+                ).to(gl.float32)
+                * P_RCP_LN2
+            )
+        # Token scalars run two tokens ahead: the loads for the token after
+        # next issue in the tail, before the output stores, so the
+        # readfirstlane's vmcnt wait never covers a store (vmcnt counts both).
+        p_tok1 = gl.minimum(p_start + p_stride, num_tokens - 1)
+        nn_main_start = gl.load(main_indptr_ptr + p_tok1)
+        nn_main_len = gl.load(main_indptr_ptr + p_tok1 + 1) - nn_main_start
+        nn_extra_start = gl.load(extra_indptr_ptr + p_tok1)
+        nn_extra_len = gl.load(extra_indptr_ptr + p_tok1 + 1) - nn_extra_start
+        if INV_ROPE:
+            n_pos = gl.load(pos_ptr + p_tok0).to(gl.int32)
+            nn_pos = gl.load(pos_ptr + p_tok1).to(gl.int32)
         if PERSIST_PREFETCH_Q:
             n_q = gl.amd.cdna4.buffer_load(
                 ptr=q_ptr,
@@ -3099,12 +3161,16 @@ def _sparse_mla(
             t_main_ids0 = (n_mg, n_mr, n_mc)
             t_extra_ids0 = (n_eg, n_er, n_ec)
             # Next token (clamped: the last iteration's prefetch is in range and
-            # unused). Its indptr scalars issue now, well ahead of their use.
+            # unused). Its indptr scalars (and this token's position) arrived
+            # in the previous token's tail; nothing waits here.
             nxt = gl.minimum(tok + p_stride, num_tokens - 1)
-            n_main_start = gl.load(main_indptr_ptr + nxt)
-            n_main_len = gl.load(main_indptr_ptr + nxt + 1) - n_main_start
-            n_extra_start = gl.load(extra_indptr_ptr + nxt)
-            n_extra_len = gl.load(extra_indptr_ptr + nxt + 1) - n_extra_start
+            n_main_start = nn_main_start
+            n_main_len = nn_main_len
+            n_extra_start = nn_extra_start
+            n_extra_len = nn_extra_len
+            if INV_ROPE:
+                t_pos = n_pos
+                n_pos = nn_pos
             t_q_dot = gl.allocate_shared_memory(
                 gl.bfloat16, [BLOCK_M, HEAD_SIZE], cfg.q_shared
             )
@@ -3238,43 +3304,46 @@ def _sparse_mla(
                 p_h_k_col,
                 True,
             )
+            if not INV_ROPE:
+                t_cs_row = cos_sin_ptr
             t_m_pv = gl.convert_layout(t_m_i, gl.SliceLayout(1, cfg.pv_layout))
             t_l_pv = gl.convert_layout(t_l_i, gl.SliceLayout(1, cfg.pv_layout))
             if HAS_SINK:
-                t_sink = (
-                    gl.amd.cdna4.buffer_load(
-                        ptr=attn_sink_ptr,
-                        offsets=p_offs_m_pv,
-                        mask=p_head_mask_pv,
-                        other=float("-inf"),
-                    ).to(gl.float32)
-                    * P_RCP_LN2
-                )
-                t_m_final = _max2(t_m_pv, t_sink)
+                t_m_final = _max2(t_m_pv, p_sink)
                 t_alpha = gl.exp2(t_m_pv - t_m_final)
-                t_l_final = t_l_pv * t_alpha + gl.exp2(t_sink - t_m_final)
-                t_acc = t_acc * t_alpha[:, None]
+                t_l_final = t_l_pv * t_alpha + gl.exp2(p_sink - t_m_final)
+                # alpha and 1/l folded: one pass over acc.
+                t_scale = t_alpha / t_l_final
             else:
-                t_l_final = t_l_pv
-            t_one_over_l = 1.0 / t_l_final
-            t_out = t_acc * t_one_over_l[:, None]
-            _epilogue_store(
+                t_scale = 1.0 / t_l_pv
+            t_out = t_acc * t_scale[:, None]
+            if INV_ROPE:
+                t_cs_row = cos_sin_ptr + t_pos.to(gl.int64) * cs_stride
+            # Scalars of the token after next (clamped like nxt), issued before
+            # this token's output stores. pos is carried as int32: an int64
+            # carry made cs_row look divergent and waterfalled the cos | sin
+            # buffer loads.
+            nn = gl.minimum(tok + 2 * p_stride, num_tokens - 1)
+            nn_main_start = gl.load(main_indptr_ptr + nn)
+            nn_main_len = gl.load(main_indptr_ptr + nn + 1) - nn_main_start
+            nn_extra_start = gl.load(extra_indptr_ptr + nn)
+            nn_extra_len = gl.load(extra_indptr_ptr + nn + 1) - nn_extra_start
+            if INV_ROPE:
+                nn_pos = gl.load(pos_ptr + nn).to(gl.int32)
+            _epilogue_store_pre(
                 t_out,
                 out_ptr,
                 out_stride0,
                 out_stride1,
                 tok,
-                0,
                 num_heads,
                 P_EPI_L,
-                pos_ptr,
-                cos_sin_ptr,
-                cs_stride,
+                t_cs_row,
                 out_scale_ptr,
                 os_stride0,
-                ROPE_DIM,
                 INV_ROPE,
                 OUT_MXFP8,
+                ROPE_DIM,
                 P_STREAM,
             )
         return
