@@ -211,9 +211,17 @@ def compile_mega_moe_stage1(
     ) else 0
     G1_FOLD = 16 if G1_SHORT else 0
     TE_MASK = (1 << EXPERT_TILE_END_TAIL_SHIFT) - 1
+    # GEMM1 A LDS ring depth per runner (main, short, fold). The main runner's A K-step copy goes out two steps
+    # ahead into a 3-buffer ring, issued after the step's B loads so the back-edge B wait leaves it in flight.
+    # Measured (ms, 2 interleaved rounds t4224/t16896/t32768): 222 1.670-1.678/5.177-5.184/9.602-9.608,
+    # 322 1.653-1.662/5.147-5.150/9.522-9.559, 333 1.661-1.663/5.143-5.192/9.544-9.553.
+    A_RING_MAIN, A_RING_SHORT, A_RING_FOLD = 3, 2, 2
+    if not (compact_dispatch and async_a_copy and pipe_weights):
+        A_RING_MAIN = A_RING_SHORT = A_RING_FOLD = 2
+    assert A_RING_MAIN * a_lds_size <= lds_pool_bytes
     if G1_FOLD:
         n_scale_bytes = (sort_block_m + 32) * (model_dim // 32)
-        assert 2 * (sort_block_m + 32) * A_K_STEP_BYTES <= lds_pool_bytes
+        assert A_RING_FOLD * (sort_block_m + 32) * A_K_STEP_BYTES <= lds_pool_bytes
         assert lds_pool_bytes + n_scale_bytes + 4 * 16 <= 160 * 1024
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
@@ -322,6 +330,7 @@ def compile_mega_moe_stage1(
         # _al1: async-LDS A copies + packed A scales in the GEMM1 K-loop.
         "_al1"
         f"{f'_fd{G1_FOLD}s{G1_SHORT}t' if G1_FOLD else ''}"
+        f"_ar{A_RING_MAIN}{A_RING_SHORT}{A_RING_FOLD}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -588,6 +597,7 @@ def compile_mega_moe_stage1(
             # buffer) and A scales pre-packed in LDS (4 ds_read_b32 per K-step instead of a ds_read_u8/v_perm chain).
             a_async_lds=True, ascale_packed=True,
             short_rows=G1_SHORT, fold_rows=G1_FOLD,
+            a_ring_main=A_RING_MAIN, a_ring_short=A_RING_SHORT, a_ring_fold=A_RING_FOLD,
         )
         _do_scheduled_tile = g1_runners[1]
         _do_short_tile = g1_runners[2] if G1_FOLD else None

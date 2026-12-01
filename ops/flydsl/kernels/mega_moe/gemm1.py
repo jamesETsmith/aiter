@@ -39,7 +39,7 @@ class _LdsF32View:
 def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
     a_scale_lds, a_lds_i32, K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, pipe_weights,
     mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero=False,
-    row_map=None):
+    row_map=None, a_ring=2):
 # fmt: on
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
@@ -50,6 +50,11 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     )
     SB_STATE_END = B_STATE_END + NUM_B_SCALE
     last = fx.Int32(K_ITERS - 1)
+    assert a_ring in (2, 3)
+    if const_expr(a_ring == 3):
+        assert async_a_copy and pipe_weights and not pair_k and K_ITERS >= 3
+    # LDS-DMA ops per A K-step copy (one per 16-byte chunk round of the CTA).
+    N_DMA = -(-(a_gather._sort_block_m * (A_K_STEP_BYTES // 16)) // a_gather._total_threads)
     tile_row_base = trb_rsrc[m_tile]
     tile_input_base = tile_row_base
     if const_expr(indirect_input):
@@ -88,7 +93,15 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             a_scale.stage(a_scale_lds, tile_row_base, row_map, None, s_srcs)
         else:
             a_scale.stage(a_scale_lds, tile_input_base, srcs=a_gather.indexed_srcs)
-        wait_lds_barrier(0 if async_a_copy else 63)
+        if const_expr(a_ring == 3):
+            # K-step 1 into ring buffer 1, issued after the A-scale stage (its ds_writes drain vmcnt in order) and
+            # left in flight: the wait below retires B0, its scales and K-step 0 only.
+            rocdl.sched_barrier(0)
+            a_gather.prefetch_to_lds(fx.Int32(A_K_STEP_BYTES), a_buf, fx.Int32(a_lds_i32))
+            rocdl.sched_barrier(0)
+            wait_lds_barrier(N_DMA)
+        else:
+            wait_lds_barrier(0 if async_a_copy else 63)
         if const_expr(async_a_copy):
             b0 = b0_early
         else:
@@ -107,8 +120,12 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             b_prev = [
                 [Vec(state[N_ACC + ni * _PACK + ks]) for ks in range(_PACK)] for ni in range(NUM_ACC_N)
             ]
-            cur_off = (sp & 1) * fx.Int32(a_lds_i32)
-            nxt_off = ((sp + 1) & 1) * fx.Int32(a_lds_i32)
+            if const_expr(a_ring == 3):
+                cur_off = (sp % fx.Int32(3)) * fx.Int32(a_lds_i32)
+                nxt_off = ((sp + 2) % fx.Int32(3)) * fx.Int32(a_lds_i32)
+            else:
+                cur_off = (sp & 1) * fx.Int32(a_lds_i32)
+                nxt_off = ((sp + 1) & 1) * fx.Int32(a_lds_i32)
             spn = sp + 1
             if const_expr(async_a_copy):
                 sb = [
@@ -139,12 +156,13 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
 
             if const_expr(async_a_copy):
                 rocdl.sched_barrier(0)
-                a_gather.prefetch_to_lds(
-                    spn * fx.Int32(A_K_STEP_BYTES),
-                    a_buf,
-                    nxt_off,
-                )
-                rocdl.sched_barrier(0)
+                if const_expr(a_ring == 2):
+                    a_gather.prefetch_to_lds(
+                        spn * fx.Int32(A_K_STEP_BYTES),
+                        a_buf,
+                        nxt_off,
+                    )
+                    rocdl.sched_barrier(0)
                 sb_next = b_scale.load_step(
                     b_row,
                     spn,
@@ -174,11 +192,17 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 sb,
                 load_next,
             )
+            if const_expr(a_ring == 3):
+                # K-step sp+2 into the buffer read at sp-1 (every wave passed that step's closing barrier), issued
+                # as the step's newest VMEM op so B(sp+1)'s wait leaves it in flight; the last loop step re-copies
+                # K-step K_ITERS-1 into the idle buffer to keep the vmcnt counts uniform.
+                spn2 = (sp + 2 < fx.Int32(K_ITERS)).select(sp + 2, last)
+                rocdl.sched_barrier(0)
+                a_gather.prefetch_to_lds(spn2 * fx.Int32(A_K_STEP_BYTES), a_buf, nxt_off)
+                rocdl.sched_barrier(0)
             if const_expr(async_a_copy):
-                wait_lds_barrier(
-                    NUM_ACC_N * _PACK
-                    + NUM_B_SCALE
-                )
+                # Retire A K-step sp+1; keep the B / B-scale loads (and, 3-buffer ring, K-step sp+2's copy) in flight.
+                wait_lds_barrier(NUM_ACC_N * _PACK + NUM_B_SCALE + (N_DMA if a_ring == 3 else 0))
             else:
                 a_gather.store(a_buf, a_regs, nxt_off)
                 wait_lds_barrier()
@@ -209,7 +233,10 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             [Vec(state[N_ACC + ni * _PACK + ks]) for ks in range(_PACK)]
             for ni in range(NUM_ACC_N)
         ]
-        final_off = (last & 1) * fx.Int32(a_lds_i32)
+        if const_expr(a_ring == 3):
+            final_off = (last % fx.Int32(3)) * fx.Int32(a_lds_i32)
+        else:
+            final_off = (last & 1) * fx.Int32(a_lds_i32)
         if const_expr(tile_zero):
             # m_tile >= 0, so this adds 0, but the offset is opaque per tile: without it every tail A ds_read
             # address folds to a loop invariant, is hoisted to the preheader and spilled at the VGPR cap.
@@ -309,8 +336,9 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 wait_lds_barrier()
             state = yield list(acc)
         acc = [Vec(r) for r in state]
-    # The epilogue aliases A_buf as cshuffle LDS after every wave finishes its final A ds_read.
-    wait_lds_barrier()
+    # The epilogue aliases A_buf as cshuffle LDS after every wave finishes its final A ds_read (and, with the
+    # 3-buffer A ring, after the last loop step's redundant A copy landed).
+    wait_lds_barrier(0 if a_ring == 3 else 63)
     epi.store(acc, m_tile, tile_row_base, n_tile_base)
 
 
@@ -446,7 +474,8 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     source_rows=0, a_dtype="fp8", out_dtype="fp8", swiglu_limit=0.0, pair_k=False, evec,
     act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False, rows_rsrc=None, lookahead=0,
     out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
-    a_async_lds=False, ascale_packed=False, plan_lookup=None, a_ahead=1):
+    a_async_lds=False, ascale_packed=False, plan_lookup=None, a_ahead=1, a_ring_main=2, a_ring_short=2,
+    a_ring_fold=2):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner.
 
@@ -542,7 +571,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
             a_scale_lds, a_lds_i32, k_iters, m_repeat, num_acc_n,
             a_k_step_bytes, pipe_weights, mfma_amajor, async_a_copy,
-            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map)
+            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map, a_ring_main)
         # fmt: on
 
     if const_expr(not short_rows):
@@ -567,7 +596,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         # fmt: off
         do_tile(m_tile, n_tile_base, expert, sched, a_gather_s, a_s2r, b_loader, b_scale, a_scale_s, mfma_s, epi_s,
             a_buf, a_scale_lds, a_lds_i32, k_iters, s_repeat, num_acc_n, a_k_step_bytes, pipe_weights, mfma_amajor,
-            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map)
+            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map, a_ring_short)
         # fmt: on
 
     if const_expr(not fold_rows):
@@ -596,7 +625,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         do_tile(m_tile, n_tile_base, expert, sched, a_gather_f, a_s2r, b_loader, b_scale, a_scale_f, mfma_f, epi_f,
             a_buf, a_scale_lds, f_rows * a_k_step_bytes // 4, k_iters, f_repeat, num_acc_n, a_k_step_bytes,
             pipe_weights, mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero,
-            row_map)
+            row_map, a_ring_fold)
         # fmt: on
 
     return expert_of_flat, do_scheduled_tile, do_short_tile, do_fold_tile
