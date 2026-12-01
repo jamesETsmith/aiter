@@ -184,6 +184,44 @@ def _softmax_pv_shared(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_su
 
 
 @gluon.jit
+def _softmax_pv_lazy(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem):
+    """Lazy step against the stale max m_i: P, its row sums and the per-warp
+    row max excess all go through one barrier, and acc is left unscaled unless
+    some row's max grew past 2^LAZY_T; past 2^LAZY_OVF the tile is redone
+    exactly."""
+    BM: gl.constexpr = cfg.BLOCK_M
+    x = S * qk_scale - m_i[:, None]
+    p = gl.exp2(x)
+    red_max.store(_row_partials(cfg, x, True))
+    red_sum.store(_row_partials(cfg, p, False))
+    p_smem.store(p.to(gl.bfloat16))
+    lin: gl.constexpr = gl.to_linear_layout(cfg.qk_layout, [BM, cfg.BLOCK_K])
+    REPL: gl.constexpr = _row_partials_repl_layout(lin, cfg.N_WARPS)
+    dall = red_max.load(REPL)
+    # NaN (m_i = -inf with masked scores) and +inf fail this test.
+    dmax = _rmax(_rmax(dall, 1), 0)
+    if dmax <= LAZY_OVF:
+        p_dot = p_smem.load(cfg.p_layout)
+        v = kv_smem.load(cfg.v_layout)
+        l_new = l_i + _row_partials_finish(cfg, red_sum, False)
+        m_new = m_i
+        acc = gl.amd.cdna4.mfma(p_dot, v, acc)
+        if dmax > LAZY_T:
+            # Rebase after the MFMA: P was valid against m_i.
+            d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
+            alpha = gl.exp2(-d)
+            m_new = m_i + d
+            l_new = l_new * alpha
+            alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
+            acc = acc * alpha_pv[:, None]
+    else:
+        m_new, l_new, acc = _softmax_pv_shared(
+            cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+        )
+    return m_new, l_new, acc
+
+
+@gluon.jit
 def _cache_load(
     ptr,
     row,
@@ -1417,9 +1455,12 @@ def _qkpv_lds(
     k_start=0,
     seg_hi=0,
     red_smem=None,
+    FIRST: gl.constexpr = 0,
 ):
     """QK -> softmax -> PV over a tile already resident in LDS. red_smem, if
-    given, holds the row max / sum exchanges; otherwise gl.reduce is used."""
+    given, holds the row max / sum exchanges; otherwise gl.reduce is used.
+    FIRST (lazy DSV4 path only): 0 tests k_start == 0 at run time, 1 compiles
+    only the exact step (a segment's peeled first tile), 2 only the lazy one."""
     neg_inf = float("-inf")
     S = _qk_scores(cfg, q_dot, q_rope_dot, kv_smem, rope_smem)
     # UNI_TILE folds the tile's range test into the score mask, which is what
@@ -1478,44 +1519,24 @@ def _qkpv_lds(
                 [[cfg.BLOCK_K, 8]], [BM, cfg.BLOCK_K], [1, 0]
             ),
         )
-        if k_start == 0:
-            # A segment's first tile: exact step (m_i may be -inf, or below
-            # this segment's scores).
+        if FIRST == 1:
+            # Peeled first tile of a segment: exact step only.
             m_new, l_new, acc = _softmax_pv_shared(
                 cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
             )
+        elif FIRST == 2:
+            m_new, l_new, acc = _softmax_pv_lazy(
+                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+            )
         else:
-            # Lazy step against the stale max m_i: P, its row sums and the
-            # per-warp row max excess all go through one barrier, and acc is
-            # left unscaled unless some row's max grew past 2^LAZY_T.
-            x = S * qk_scale - m_i[:, None]
-            p = gl.exp2(x)
-            red_max.store(_row_partials(cfg, x, True))
-            red_sum.store(_row_partials(cfg, p, False))
-            p_smem.store(p.to(gl.bfloat16))
-            lin: gl.constexpr = gl.to_linear_layout(cfg.qk_layout, [BM, cfg.BLOCK_K])
-            REPL: gl.constexpr = _row_partials_repl_layout(lin, cfg.N_WARPS)
-            dall = red_max.load(REPL)
-            # NaN (m_i = -inf with masked scores) and +inf fail this test.
-            dmax = _rmax(_rmax(dall, 1), 0)
-            if dmax <= LAZY_OVF:
-                p_dot = p_smem.load(cfg.p_layout)
-                v = kv_smem.load(cfg.v_layout)
-                l_new = l_i + _row_partials_finish(cfg, red_sum, False)
-                m_new = m_i
-                acc = gl.amd.cdna4.mfma(p_dot, v, acc)
-                if dmax > LAZY_T:
-                    # Rebase after the MFMA: P was valid against m_i.
-                    d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
-                    alpha = gl.exp2(-d)
-                    m_new = m_i + d
-                    l_new = l_new * alpha
-                    alpha_pv = gl.convert_layout(
-                        alpha, gl.SliceLayout(1, cfg.pv_layout)
-                    )
-                    acc = acc * alpha_pv[:, None]
-            else:
+            if k_start == 0:
+                # A segment's first tile: exact step (m_i may be -inf, or below
+                # this segment's scores).
                 m_new, l_new, acc = _softmax_pv_shared(
+                    cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+                )
+            else:
+                m_new, l_new, acc = _softmax_pv_lazy(
                     cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
                 )
         return m_new, l_new, acc
@@ -2137,6 +2158,82 @@ def _dsv4_scales(cfg, seg, sc):
 
 
 @gluon.jit
+def _dsv4_tile_step(
+    cfg,
+    seg,
+    base,
+    k_t,
+    hi,
+    offs_full,
+    offs_rope,
+    k_rng_slot,
+    k_rng_rope,
+    k_rng_col,
+    ids,
+    MG: gl.constexpr,
+    q_dot,
+    q_rope_dot,
+    m_i,
+    l_i,
+    acc,
+    head_mask,
+    qk_scale,
+    v_scale,
+    kv_smem,
+    rope_smem,
+    red_smem,
+    FIRST: gl.constexpr,
+):
+    """One non-prefetched _dsv4_segment tile: gather, stage, read the next
+    tile's slot ids, then QK/softmax/PV. Returns the next ids and the state."""
+    BK: gl.constexpr = cfg.BLOCK_K
+    tile = _dsv4_gather(
+        cfg,
+        seg,
+        k_t,
+        hi,
+        offs_full,
+        offs_rope,
+        k_rng_slot,
+        k_rng_rope,
+        k_rng_col,
+        ids,
+        MG,
+    )
+    _stage(
+        cfg,
+        seg,
+        tile[0],
+        _dsv4_scales(cfg, seg, tile[1]),
+        tile[2],
+        kv_smem,
+        rope_smem,
+    )
+    valid = tile[3] != 0
+    ids = _dsv4_slot_ids(cfg, base, k_t + BK, hi, k_rng_slot, k_rng_rope, k_rng_col)
+    m_i, l_i, acc = _qkpv_lds(
+        cfg,
+        seg,
+        valid,
+        q_dot,
+        q_rope_dot,
+        m_i,
+        l_i,
+        acc,
+        head_mask,
+        qk_scale,
+        v_scale,
+        kv_smem,
+        rope_smem,
+        k_t,
+        hi,
+        red_smem,
+        FIRST,
+    )
+    return ids, m_i, l_i, acc
+
+
+@gluon.jit
 def _dsv4_segment(
     cfg,
     seg,
@@ -2189,7 +2286,33 @@ def _dsv4_segment(
             target = _first_valid_slot(cfg, seg, gl.max(ids[0], axis=0), lo + BK, hi)
             n = gl.where(target < 0, 0, n)
             seg = _with_target(seg, target)
-        if n > 0:
+        # Lazy-softmax programs peel each segment's exact first tile out of the
+        # loop, so acc has a single PV producer per loop iteration (same
+        # predicate as _qkpv_lds's LAZY).
+        PEEL: gl.constexpr = (
+            (not PREFETCH)
+            and (red_smem is not None)
+            and cfg.BLOCK_M == 64
+            and (not cfg.FP8_MFMA)
+            and (not cfg.ASYNC_LDS)
+            and seg.fmt.KIND == "fp8_dsv4_mla"
+        )
+        if PEEL:
+            if n > 0:
+                ids, m_i, l_i, acc = _dsv4_tile_step(
+                    cfg, seg, base, lo, hi, offs_full, offs_rope, k_rng_slot,
+                    k_rng_rope, k_rng_col, ids, MG, q_dot, q_rope_dot, m_i, l_i,
+                    acc, head_mask, qk_scale, v_scale, kv_smem, rope_smem,
+                    red_smem, 1,
+                )
+                for t in range(1, n):
+                    ids, m_i, l_i, acc = _dsv4_tile_step(
+                        cfg, seg, base, lo + t * BK, hi, offs_full, offs_rope,
+                        k_rng_slot, k_rng_rope, k_rng_col, ids, MG, q_dot,
+                        q_rope_dot, m_i, l_i, acc, head_mask, qk_scale, v_scale,
+                        kv_smem, rope_smem, red_smem, 2,
+                    )
+        elif n > 0:
             if PREFETCH:
                 tile = _dsv4_gather(
                     cfg,
