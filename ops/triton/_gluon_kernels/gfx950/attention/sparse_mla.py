@@ -524,8 +524,13 @@ class Cfg:
             )
         )
         KW = MFMA_K // 2
-        self.q_layout = gl.constexpr(gl.DotOperandLayout(0, self.qk_layout, KW))
-        self.k_layout = gl.constexpr(gl.DotOperandLayout(1, self.qk_layout, KW))
+        # 64-head dsv4 bf16 tiles: k_width 8 makes each lane's Q / K operand read a
+        # single 16 B b128 (column 8*(lane/16)) instead of a 32 B pair, which the
+        # WIDE_PAD q / kv pads below spread over all banks.
+        QK_KW8 = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512 and not FP8_MFMA
+        QKW = 8 if QK_KW8 else KW
+        self.q_layout = gl.constexpr(gl.DotOperandLayout(0, self.qk_layout, QKW))
+        self.k_layout = gl.constexpr(gl.DotOperandLayout(1, self.qk_layout, QKW))
         self.p_layout = gl.constexpr(gl.DotOperandLayout(0, self.pv_layout, KW))
         self.v_layout = gl.constexpr(gl.DotOperandLayout(1, self.pv_layout, KW))
 
@@ -567,15 +572,17 @@ class Cfg:
             )
         )
         # 64-head dsv4 tiles: a 512-wide row padded 8 per 128 has a 272-dword pitch
-        # (16 mod 64 banks), so rows r, r+4 and r+16 start on the same bank. An extra
-        # 8 every 4 rows and 16 every 16 rows give row starts 16r + 4(r/4) + 8(r/16)
-        # mod 64: distinct for the 16-row K / Q b128 reads and tiling all banks for
-        # the V tr-b64 half-waves. Pads sit on 128-element / row boundaries.
+        # (16 mod 64 banks), so rows r and r+4 start on the same bank. With the
+        # k_width-8 Q / K operand reads (one b128 per lane at column 8*(lane/16)), an
+        # extra 16 every 8 rows (row starts 16r + 8(r/8) mod 64) spreads the K and Q
+        # reads over all banks. Measured on case_01 (SQ_LDS_BANK_CONFLICT): the q pad
+        # sets the Q-read conflicts (-31% vs [[128,8],[2048,8]]); every kv pad in
+        # this family ties, while [[128,8]] alone or other intervals add conflicts.
         WIDE_PAD = DSV4_WALK and BLOCK_M == 64 and KV_DIM == 512
         if DSV4_WALK:
             # Pad 8 (16 B, keeps 128-bit accesses aligned) every 128 elements: spreads
             # the 64 B-per-lane row stores and the 16x16x32 K / V reads over the banks.
-            kv_pad = [[128, 8], [2048, 8], [8192, 16]] if WIDE_PAD else [[128, 8]]
+            kv_pad = [[128, 8], [4096, 16]] if WIDE_PAD else [[128, 8]]
             self.kv_shared = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
                     kv_pad, [BLOCK_K, KV_DIM], [1, 0]
@@ -602,8 +609,8 @@ class Cfg:
         # separate rope part stays in registers.
         Q_LDS = BLOCK_M >= 64 and not FP8_MFMA
         self.Q_LDS = gl.constexpr(Q_LDS)
-        # Q only has the 16-row b128 read, so the 4-row term alone is enough.
-        q_pad = [[128, 8], [2048, 8]] if WIDE_PAD else [[128, 8]]
+        # Q only has the 16-row b128 read; same 8-row term as kv (see above).
+        q_pad = [[128, 8], [4096, 16]] if WIDE_PAD else [[128, 8]]
         self.q_shared = gl.constexpr(
             gl.PaddedSharedLayout.with_identity_for(
                 q_pad, [BLOCK_M, KV_DIM], [1, 0]
