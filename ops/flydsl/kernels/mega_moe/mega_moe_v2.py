@@ -19,6 +19,7 @@ from ..flydsl_dispatch_combine_intranode_op import (
     FlyDSLDispatchCombineIntraNodeOp,
     GroupMajorPayloadArena,
     _check_block_num_resident,
+    _device_cu_count,
     _resolve_launch_geometry,
     _token_bytes_for,
     _token_view_dim_for,
@@ -55,6 +56,11 @@ from .weights import (
 __all__ = ["MegaMoEV2"]
 
 _ROW_STRIDE_COMBINE_MODULES = {}
+
+# Aligned-row combine grid when no explicit / tuned geometry applies: its Stage 3 streams every (token, slot)
+# row from HBM, and the op default (128 blocks) leaves half of the CUs idle on that read.
+_ALIGNED_COMBINE_BLOCK_NUM = 256
+_ALIGNED_COMBINE_WARP_NUM = 16
 
 
 def _i8_offset_to_accum(i32_val):
@@ -101,6 +107,17 @@ _GROUP_COMBINE_PATCH = (
                     _g_lead.append(_lead)
                     # Skipped slots decode as int8 (always finite) with a zero scale: they add exactly 0.
                     _g_int8.append(_grp | (~_lead))
+                    # A non-lead slot reads through a zero-record buffer resource: its loads return 0 without a
+                    # memory request (decoded as int8 with a zero scale, it still adds exactly 0). Wave-uniform,
+                    # since each warp owns one token.
+                    _g_addr = wave_uniform_i64(
+                        addr_shmem_tok + fx.Int64(tok_id * experts_per_token + _gj) * nbytes
+                    )
+                    _g_nrec = wave_uniform_i64(_lead.select(fx.Int64(0xFFFFFFFF), fx.Int64(0)))
+                    expert_rsrcs[_gj] = create_buffer_resource_from_addr(_g_addr, num_records_bytes=_g_nrec)
+                    expert_scale_rsrcs[_gj] = create_buffer_resource_from_addr(
+                        _g_addr + fx.Int64(hidden_dim), num_records_bytes=_g_nrec
+                    )
 """,
     ),
     (
@@ -1632,6 +1649,9 @@ class MegaMoEV2:
             "combine", cfg.combine_block_num, cfg.combine_warp_num_per_block, cfg.tuning_table,
             cur_tok, _DEFAULT_COMBINE_BLOCK_NUM, _DEFAULT_COMBINE_WARP_NUM,
         )
+        if cfg.combine_block_num is None and (bn, wpb) == (_DEFAULT_COMBINE_BLOCK_NUM, _DEFAULT_COMBINE_WARP_NUM):
+            bn = min(_ALIGNED_COMBINE_BLOCK_NUM, _device_cu_count(torch.cuda.current_device()))
+            wpb = _ALIGNED_COMBINE_WARP_NUM
         _check_block_num_resident("combine", bn)
         c_dtype = self._g2_combine_placeholder.dtype
         key = (c_dtype, bn, wpb, bool(mask_topk_ids), bool(group))
