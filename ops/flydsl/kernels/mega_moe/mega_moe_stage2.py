@@ -671,6 +671,9 @@ _G2_XW_WALK = True
 _G2_XW_GM = 12
 _G2_XW_INTERLEAVE = True
 _G2_XW_NT = False
+# 8 waves (2 per SIMD, 64 accumulator columns each) for the BM64 x BN512 tile: a second resident wave per SIMD
+# issues MFMAs while the other waits on vmcnt.
+_G2_NW8 = True
 
 
 # fmt: off
@@ -769,7 +772,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # The stash lives in the CShuffle slab rows past the A stages (idle during the K-loop): wave w owns slab
     # rows a_end_row + w + NW * c, each holding _STASH_ROWS_PER_CHUNK stash rows of 768 bytes
     # (512 payload bytes, then a dword per lane: the e8m0 scale, lanes 61..63 the row's uniform values).
-    NW = 4
+    NW = 8 if (_G2_NW8 and BM == 64 and BN == 512) else 4
     stash_rows = BM // NW
     a_end_row = -(-(aStages * BM * KH_TILE_A) // (BN * 4))
     a_end_row = -(-a_end_row // NW) * NW
@@ -831,13 +834,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("_gsf1sp1" if fused_gs else "")
         + ("_rmw1" if fused_gs and _G2_ROUND_MAJOR_WALK else "")
         + (f"_xw{_G2_XW_GM}i{int(_G2_XW_INTERLEAVE)}nt{int(use_nt)}pc1" if xw_walk else "")
+        + (f"_nw{NW}" if NW != 4 else "")
     )
 
     if _row_nbytes != (N_OUT + N_OUT // 32 if p2p_quant_type == "fp8_blockwise_1x32" else N_OUT * 2):
         kernel_name += f"_rs{_row_nbytes}"
 
     # fmt: off
-    @flyc.kernel(name=kernel_name, known_block_size=[256, 1, 1])
+    @flyc.kernel(name=kernel_name, known_block_size=[NW * 64, 1, 1])
     def kernel_epilog_v2(arg_aq: fx.Int64, arg_ascale: fx.Int64, arg_bq: fx.Int64, arg_bscale: fx.Int64,
         arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_max_expert_tiles: fx.Int64, arg_stids: fx.Int64,
         arg_sweights: fx.Int64, arg_trb: fx.Int64, arg_expert_tile_end: fx.Int64,
@@ -1124,7 +1128,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         def issue_all_a_loads(m_row0):
             for slot in range_constexpr(kStages):
                 issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, slot, m_row0, wave, lane,
-                    is_f8, KH_TILE_A, k_bytes, BM=BM)
+                    is_f8, KH_TILE_A, k_bytes, BM=BM, NW=NW)
 
         def run_unit(unit_bx, m_block_idx, trb_v, eid_raw):
             # Map each Stage2 BM sub-tile to its Stage1 SBM metadata row. trb_v / eid_raw were loaded at the
@@ -1144,7 +1148,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             # fmt: off
             accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
-                i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX,
+                i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, NW=NW,
                 aStages=aStages, a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist,
                 g2_b2stage=g2_b2stage, g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
                 expert_offset=_expert_offset,
@@ -1160,7 +1164,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.ptr_store(stid_v, meta.packed + tx_i32)
                 fx.ptr_store(sweight_v, meta.weight + tx_i32)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
-                BM=BM, BN=BN, npes=npes, topk=topk,
+                BM=BM, BN=BN, NW=NW, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
                 comb_inp_nbytes=_comb_inp_nbytes, meta=meta, g2_bf16_lds=g2_bf16_lds,
                 p2p_quant_type=p2p_quant_type, scatter_vec=scatter_vec, row_nbytes=_row_nbytes,
@@ -1496,7 +1500,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             arg_pair_config, arg_parity,
             arg_p2p_comb_inp, arg_partial, i32_max_m_blocks, i32_inter,
             i32_hidden, i32_kpad, i32_npad,
-        ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=(grid_x, 1, 1), block=(NW * 64, 1, 1), stream=stream)
 
     launch_group = (group, fused_gs)
     return launch, launch_group
