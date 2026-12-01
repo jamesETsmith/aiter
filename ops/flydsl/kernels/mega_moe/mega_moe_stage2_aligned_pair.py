@@ -23,6 +23,7 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
+from .dispatch import EXPERT_TILE_END_TAIL_SHIFT
 from .gemm2 import (
     _resolve_g2_knobs,
     gemm2_compute_v2,
@@ -232,7 +233,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         f"_seqacc4_sv{ALIGNED_PAIR_SCATTER_VEC}_ms1"
         f"_a{a_dtype}_nt{int(use_nt)}_bh{int(g2_bhoist)}b2{int(g2_b2stage)}"
         f"apf{int(g2_ascale_pf)}da{int(g2_deep_a_pipeline)}"
-        "_rtv3_rq2_hw1"
+        "_rtv3_rq2_hw1_te20"
     )
 
     # fmt: off
@@ -287,8 +288,8 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
             safe_prev_b = (pair_b_rt > 0).select(
                 pair_b_rt - 1, fx.Int32(0)
             )
-            prev_a = expert_tile_end[safe_prev_a] * fx.Int32(SBM)
-            prev_b = expert_tile_end[safe_prev_b] * fx.Int32(SBM)
+            prev_a = (expert_tile_end[safe_prev_a] & fx.Int32((1 << EXPERT_TILE_END_TAIL_SHIFT) - 1)) * fx.Int32(SBM)
+            prev_b = (expert_tile_end[safe_prev_b] & fx.Int32((1 << EXPERT_TILE_END_TAIL_SHIFT) - 1)) * fx.Int32(SBM)
             group_a_lane = (pair_a_rt > 0).select(
                 prev_a, fx.Int32(0)
             )

@@ -96,6 +96,8 @@ def compile_mega_moe_prepare(
         f"_qcu{quant_blocks}qcap{quant_cu_capacity}{quant_suffix}"
         "_fov_runtime_dyn"
         f"_tss{tile_state_stride}_v13"
+        # _te20: EXPERT_TILE_END carries the last tile's real rows from bit 20 (stage-1 tail fold).
+        "_te20"
         f"{'_pf1_pg1' if parallel_fanout else ''}"
         f"{'_qfo1' if defer_fanout_to_quant else ''}"
     )

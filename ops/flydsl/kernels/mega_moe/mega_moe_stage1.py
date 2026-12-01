@@ -21,6 +21,7 @@ from ..tensor_shim import (
     ptr_buf_tensor,
 )
 from .dispatch import (
+    EXPERT_TILE_END_TAIL_SHIFT,
     DispatchSlot,
     emit_direct_fixed_slot_finalize,
     emit_direct_fixed_slot_payload,
@@ -197,6 +198,23 @@ def compile_mega_moe_stage1(
     cs_size = sort_block_m * cs_tile_n
     lds_pool_bytes = max(2 * a_lds_size, cs_size * 4)
     n_scale_bytes = sort_block_m * (model_dim // 32)
+    # Tail tiles (compact XCD-affine claim; the planner publishes each expert's last-tile real rows in
+    # EXPERT_TILE_END). An expert whose last m-tile has at most G1_FOLD real rows runs its last two m-tiles as one
+    # sort_block_m + G1_FOLD row unit (A and its scales staged as sort_block_m + 32 rows), so the tail does not
+    # stream its W1 slices again; a last m-tile with G1_FOLD+1..G1_SHORT real rows runs as a G1_SHORT-row tile.
+    # Measured (interleaved, ms t4224/t16896/t32768): fold16 1.708/5.341/9.745 vs none 1.744/5.318/9.726;
+    # + short32 1.674/5.292/9.707; short64 1.678/5.292/9.715 vs short32 1.691/5.308/9.735 (4 rounds);
+    # fold32 1.785/5.556/10.16 (spills); short32 + a second short64 runner slower in every case.
+    G1_SHORT = 64 if (
+        compact_dispatch and sort_block_m == 128 and async_a_copy and pipe_weights
+        and a_dtype == "fp8" and fuse_mtpr >= INDEXED_PAYLOAD_MIN_MTPR
+    ) else 0
+    G1_FOLD = 16 if G1_SHORT else 0
+    TE_MASK = (1 << EXPERT_TILE_END_TAIL_SHIFT) - 1
+    if G1_FOLD:
+        n_scale_bytes = (sort_block_m + 32) * (model_dim // 32)
+        assert 2 * (sort_block_m + 32) * A_K_STEP_BYTES <= lds_pool_bytes
+        assert lds_pool_bytes + n_scale_bytes + 4 * 16 <= 160 * 1024
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr, fz_rank = int(fuse_cap), int(fuse_mtpr), int(rank)
@@ -252,6 +270,7 @@ def compile_mega_moe_stage1(
         bc_ticket: fx.Array[fx.Int8, 16, 16]
         bc_work: fx.Array[fx.Int8, 16, 16]
         bc_sched: fx.Array[fx.Int8, 16, 16]
+        bc_fold: fx.Array[fx.Int8, 16, 16]
 
     # Paired GEMM1 K loop for fixed-slot tiles with LDS-DMA A copies; compact
     # prefill is slower with it (its 8-wave tiles already hide the latency).
@@ -302,6 +321,7 @@ def compile_mega_moe_stage1(
         "_tzf1"
         # _al1: async-LDS A copies + packed A scales in the GEMM1 K-loop.
         "_al1"
+        f"{f'_fd{G1_FOLD}s{G1_SHORT}t' if G1_FOLD else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -537,7 +557,7 @@ def compile_mega_moe_stage1(
             fx.get_iter(out_scale), fx.Int8, num_records_bytes=os_nbytes
         )
 
-        _, _do_scheduled_tile = build_fused_gemm1(
+        g1_runners = build_fused_gemm1(
             x_tensor=x, w_rsrc=w_rsrc,
             sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
             trb_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
@@ -563,7 +583,11 @@ def compile_mega_moe_stage1(
             # A K-step copies as async LDS DMA (the step's A ds_reads no longer wait on the copy into the other
             # buffer) and A scales pre-packed in LDS (4 ds_read_b32 per K-step instead of a ds_read_u8/v_perm chain).
             a_async_lds=True, ascale_packed=True,
+            short_rows=G1_SHORT, fold_rows=G1_FOLD,
         )
+        _do_scheduled_tile = g1_runners[1]
+        _do_short_tile = g1_runners[2] if G1_FOLD else None
+        _do_fold_tile = g1_runners[3] if G1_FOLD else None
 
         if tid == fx.Int32(0):
             local_plan_ready = disp_rsrc[fx.Int32(int(DispatchSlot.PLAN_READY))]
@@ -626,11 +650,14 @@ def compile_mega_moe_stage1(
         # may not have read first_work yet.
         sched_scratch = fx.recast_iter(fx.Int32, lds.bc_sched.ptr)
         sched_scratch_view = fx.make_view(sched_scratch, fx.make_layout(1, 1))
+        # Claimed unit kind, written with work_scratch: 0 full tile, 1 folded head + tail, 2 short tail tile.
+        fold_scratch = fx.recast_iter(fx.Int32, lds.bc_fold.ptr)
+        fold_scratch_view = fx.make_view(fold_scratch, fx.make_layout(1, 1))
         work_shard = consumer_id & fx.Int32(WORK_SHARDS - 1)
         work_batch = WORK_BATCH
         assert N_TILES % work_batch == 0
 
-        def _run_work_batch(first_work, scheduled_first):
+        def _run_work_batch(first_work, scheduled_first, fold_flag):
             for batch_offset in range_constexpr(work_batch):
                 if const_expr(compact_dispatch):
                     work = use_ready_order.select(
@@ -649,13 +676,26 @@ def compile_mega_moe_stage1(
                         # only repeated it 8x.
                         if tid == fx.Int32(0):
                             _wait_tile_payload(work)
+                            if const_expr(G1_FOLD):
+                                if fold_flag == fx.Int32(1):
+                                    # The folded tail's rows (and srcmap) land with the next m-tile.
+                                    _wait_tile_payload(work + fx.Int32(N_TILES))
                             comm_ops.fence_system_acquire()
                         fx.barrier()
-                    _do_scheduled_tile(work)
+                    if const_expr(G1_FOLD):
+                        if fold_flag == fx.Int32(1):
+                            _do_fold_tile(work)
+                        if fold_flag == fx.Int32(2):
+                            _do_short_tile(work)
+                        if fold_flag == fx.Int32(0):
+                            _do_scheduled_tile(work)
+                    else:
+                        _do_scheduled_tile(work)
 
         while consumer_active:
             if tid == fx.Int32(0):
                 first_work = fx.Int32(0)
+                fold_unit = fx.Int32(0)
                 if const_expr(compact_dispatch):
                     if use_ready_order:
                         first_work = fx.Int32(
@@ -690,17 +730,30 @@ def compile_mega_moe_stage1(
                                 expert = head + slot_j * fx.Int32(8)
                                 live = expert < fx.Int32(fz_epr)
                                 safe_e = live.select(expert, fx.Int32(0))
-                                t_end = tile_end_rsrc[safe_e]
+                                te_word = tile_end_rsrc[safe_e]
+                                t_end = te_word & fx.Int32(TE_MASK)
                                 prev_e = (safe_e > fx.Int32(0)).select(
                                     safe_e - fx.Int32(1), fx.Int32(0)
                                 )
                                 t_beg = (safe_e > fx.Int32(0)).select(
-                                    tile_end_rsrc[prev_e], fx.Int32(0)
+                                    tile_end_rsrc[prev_e] & fx.Int32(TE_MASK), fx.Int32(0)
                                 )
                                 e_tiles = t_end - t_beg
-                                ok = live & (slot_r < e_tiles * fx.Int32(N_TILES))
-                                g_div = (e_tiles > fx.Int32(0)).select(
-                                    e_tiles, fx.Int32(1)
+                                e_eff = e_tiles
+                                if const_expr(G1_FOLD):
+                                    # Last tile real rows (0: its expert has no fold-eligible tail).
+                                    tail_rows = te_word >> fx.Int32(EXPERT_TILE_END_TAIL_SHIFT)
+                                    fold_e = (tail_rows > fx.Int32(0)) & (
+                                        tail_rows <= fx.Int32(G1_FOLD)
+                                    ) & (e_tiles >= fx.Int32(2))
+                                    # A 17..G1_SHORT-row tail runs as a short G1_SHORT-row tile.
+                                    short_e = (tail_rows > fx.Int32(G1_FOLD)) & (
+                                        tail_rows <= fx.Int32(G1_SHORT)
+                                    ) & (e_tiles >= fx.Int32(2))
+                                    e_eff = e_tiles - fold_e.select(fx.Int32(1), fx.Int32(0))
+                                ok = live & (slot_r < e_eff * fx.Int32(N_TILES))
+                                g_div = (e_eff > fx.Int32(0)).select(
+                                    e_eff, fx.Int32(1)
                                 )
                                 n_slice = slot_r // g_div
                                 m_in = slot_r - n_slice * g_div
@@ -709,6 +762,10 @@ def compile_mega_moe_stage1(
                                     unit,
                                     live.select(total_work + fx.Int32(1), total_work),
                                 )
+                                if const_expr(G1_FOLD):
+                                    last_m = ok & (m_in == e_eff - fx.Int32(1))
+                                    fold_unit = (last_m & fold_e).select(fx.Int32(1), fold_unit)
+                                    fold_unit = (last_m & short_e).select(fx.Int32(2), fold_unit)
                                 found = live
                 else:
                     local_work = fx.Int32(
@@ -727,8 +784,12 @@ def compile_mega_moe_stage1(
                 fx.ptr_store(
                     Vec.from_elements([first_work], fx.Int32), sched_scratch
                 )
+                fx.ptr_store(
+                    Vec.from_elements([fold_unit], fx.Int32), fold_scratch
+                )
             fx.barrier()
             first_work = Vec(work_scratch_view.load())[0]
+            fold_flag = Vec(fold_scratch_view.load())[0]
             if (  # noqa: SIM102 - preserve DSL staging
                 const_expr(compact_dispatch)
                 and first_work < total_work
@@ -759,7 +820,7 @@ def compile_mega_moe_stage1(
             if const_expr(compact_dispatch):  # noqa: SIM102 - preserve DSL staging
                 if use_ready_order:
                     comm_ops.fence_system_acquire()
-            _run_work_batch(first_work, scheduled_first)
+            _run_work_batch(first_work, scheduled_first, fold_flag)
             consumer_active = (first_work < total_work) | (
                 first_work == total_work + fx.Int32(1)
             )

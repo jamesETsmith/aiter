@@ -545,11 +545,12 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     # fmt: off
     a_gather_s = ATileLoader(row_bytes=model_dim, sort_block_m=short_rows, k_step_bytes=a_k_step_bytes,
         total_threads=total_threads, swizzle=swizzle_a, x_tensor=x_tensor, async_copy=async_a_copy,
-        async_lds=a_async_lds)
+        async_lds=a_async_lds, indexed_input=indexed_input, row_map_rsrc=row_map_rsrc,
+        source_rows=source_rows, a_dtype=a_dtype)
     a_scale_s = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=s_repeat, model_dim=model_dim, sort_block_m=short_rows,
-        total_threads=total_threads, packed=ascale_packed)
+        total_threads=total_threads, indexed_input=indexed_input, row_map_rsrc=row_map_rsrc, packed=ascale_packed)
     # fmt: on
-    mfma_s = MfmaScaleGU(m_repeat=s_repeat, num_acc_n=num_acc_n)
+    mfma_s = MfmaScaleGU(m_repeat=s_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
     epi_s = make_epilogue(s_repeat, short_rows)
 
     def do_short_tile(flat):
@@ -564,19 +565,20 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
 
     if const_expr(not fold_rows):
         return expert_of_flat, do_scheduled_tile, do_short_tile
-    assert async_a_copy and pipe_weights and fold_rows in (16, short_rows)
+    assert async_a_copy and pipe_weights and fold_rows in (16, 32)
     f_repeat = (sort_block_m + fold_rows) // 16
     # A and its scales are staged in whole 32-row groups (rows past the tail are its padding).
-    f_rows = sort_block_m + short_rows
+    f_rows = sort_block_m + 32
     # fmt: off
     a_gather_f = ATileLoader(row_bytes=model_dim, sort_block_m=f_rows, k_step_bytes=a_k_step_bytes,
         total_threads=total_threads, swizzle=swizzle_a, x_tensor=x_tensor, async_copy=async_a_copy,
-        async_lds=a_async_lds)
+        async_lds=a_async_lds, indexed_input=indexed_input, row_map_rsrc=row_map_rsrc,
+        source_rows=source_rows, a_dtype=a_dtype)
     a_scale_f = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=f_rows // 16, model_dim=model_dim, sort_block_m=f_rows,
-        total_threads=total_threads, packed=ascale_packed)
+        total_threads=total_threads, indexed_input=indexed_input, row_map_rsrc=row_map_rsrc, packed=ascale_packed)
     # fmt: on
-    mfma_f = MfmaScaleGU(m_repeat=f_repeat, num_acc_n=num_acc_n)
-    epi_t = epi_s if fold_rows == short_rows else make_epilogue(fold_rows // 16, fold_rows)
+    mfma_f = MfmaScaleGU(m_repeat=f_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
+    epi_t = make_epilogue(fold_rows // 16, fold_rows)
     epi_f = _FoldEpilogue(epi, epi_t, m_repeat * num_acc_n, sort_block_m)
 
     def do_fold_tile(flat):

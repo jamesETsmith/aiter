@@ -25,7 +25,7 @@ from ..tensor_shim import (
     ptr_buf_tensor,
 )
 
-from .dispatch import OWNER_GROUP_MAX_TOPK, OWNER_GROUP_MIN_K
+from .dispatch import EXPERT_TILE_END_TAIL_SHIFT, OWNER_GROUP_MAX_TOPK, OWNER_GROUP_MIN_K
 from .gemm2 import (
     _DEFERRED_POINTS,
     _resolve_g2_knobs,
@@ -721,6 +721,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     if lds_bytes > 160 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
+    # Skip BM blocks of a stage 1 tile that hold only padding rows (see run_unskipped_unit).
+    SKIP_PAD_BLOCKS = SBM > BM and npes * max_tok < (1 << 24) and not fixed_slot_dispatch
     # The aligned-pair residual launch (runtime_pair_skip) shares its receiver with the aligned-pair kernel,
     # which hard-codes the packed stride; every other launch uses the 128 B-aligned stride.
     _row_nbytes = stage2_p2p_row_nbytes(N_OUT, p2p_quant_type, aligned=not runtime_pair_skip)
@@ -790,6 +792,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"da{int(g2_deep_a_pipeline)}sp{g2_group_num}x{g2_m01}"
         f"_bf16lds{int(g2_bf16_lds)}_{p2p_quant_type}"
         f"_rps{int(runtime_pair_skip)}_rtv3{int(runtime_pair_skip)}"
+        f"{'_te20' if runtime_pair_skip else ''}"
+        f"{'_spb2' if SKIP_PAD_BLOCKS else ''}"
         f"_sv{scatter_vec}_tb2_rsm1"
         + (f"_xh{xcd_gm}t{xcd_max_mblocks}" if xcd_sched else "")
         + ("_el1" if _epi_lean else "")
@@ -853,8 +857,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 safe_prev_b = (skip_b > fx.Int32(0)).select(
                     skip_b - fx.Int32(1), fx.Int32(0)
                 )
-                prev_a = expert_tile_end[safe_prev_a] * fx.Int32(SBM)
-                prev_b = expert_tile_end[safe_prev_b] * fx.Int32(SBM)
+                prev_a = (expert_tile_end[safe_prev_a] & fx.Int32((1 << EXPERT_TILE_END_TAIL_SHIFT) - 1)) * fx.Int32(SBM)
+                prev_b = (expert_tile_end[safe_prev_b] & fx.Int32((1 << EXPERT_TILE_END_TAIL_SHIFT) - 1)) * fx.Int32(SBM)
                 skip_base_a_lane = (skip_a > fx.Int32(0)).select(
                     prev_a, fx.Int32(0)
                 )
@@ -1132,6 +1136,15 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     & (m_row < skip_base_b + skip_rows)
                 )
                 skip = (in_a | in_b).select(fx.Int32(1), fx.Int32(0))
+            if const_expr(SKIP_PAD_BLOCKS):
+                # Stage 1 tiles put their real rows first, so a BM block past the first of its SBM tile whose first
+                # row is padding (srcmap = npes * max_tok, the planner's invalid source) holds no rows to scatter.
+                row_in_sb = m_row - (m_row // fx.Int32(SBM)) * fx.Int32(SBM)
+                if row_in_sb != fx.Int32(0):
+                    # Compact plans place tile t at srcmap rows t * SBM (tile_row_base[t] == t * SBM), so the block's
+                    # first srcmap row is m_row itself and its load does not wait on trb_v.
+                    first_src = stids_buf[m_row]
+                    skip = (first_src == fx.Int32(npes * max_tok)).select(fx.Int32(1), skip)
             if skip == fx.Int32(0):
                 issue_all_a_loads(m_row)
                 rocdl.sched_barrier(0)

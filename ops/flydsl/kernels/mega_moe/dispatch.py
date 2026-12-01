@@ -72,6 +72,8 @@ class DispatchSlot(IntEnum):
 
 
 DISPATCH_TABLE_SIZE = max(DispatchSlot) + 1
+# EXPERT_TILE_END (compact plan): low bits are the expert's tile end, bits from here its last tile's real rows.
+EXPERT_TILE_END_TAIL_SHIFT = 20
 
 
 @flyc.jit
@@ -1273,9 +1275,15 @@ def emit_dispatch_plan(
                     payload_chunk_rows=payload_chunk_rows,
                     fz_tile_m=fz_tile_m,
                 )
+                # Bits 20+: real rows of the expert's last tile when it and the tile before it are both in the
+                # normal section (contiguous rows), else 0. Stage 1 folds a short tail into the tile before it.
+                tail_rows = (normal_num_tiles >= fx.Int32(2)).select(
+                    normal_count - (normal_num_tiles - fx.Int32(1)) * fx.Int32(fz_tile_m),
+                    fx.Int32(0),
+                )
                 expert_tile_end[local_expert] = (
-                    local_row_base + padded_rows
-                ) // fx.Int32(fz_tile_m)
+                    (local_row_base + padded_rows) // fx.Int32(fz_tile_m)
+                ) | (tail_rows << fx.Int32(EXPERT_TILE_END_TAIL_SHIFT))
                 if const_expr(fz_epr <= 64):
                     if group_member:
                         _store_expert_metadata(
