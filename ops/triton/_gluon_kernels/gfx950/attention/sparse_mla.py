@@ -58,6 +58,11 @@ from aiter.ops.triton.utils.common_utils import strip_annotate
 # row is guarded), so propagate instead.
 _MAX_PROP_NAN: gl.constexpr = gl.constexpr(PropagateNan.ALL)
 
+# Lazy softmax (DSV4, 64 heads): rescale only when a row max grows by more
+# than 2^LAZY_T over the stale reference; past 2^LAZY_OVF redo the tile exactly.
+LAZY_T: gl.constexpr = gl.constexpr(16.0)
+LAZY_OVF: gl.constexpr = gl.constexpr(64.0)
+
 _CG: gl.constexpr = gl.constexpr(".cg")
 _NO_CACHE: gl.constexpr = gl.constexpr("")
 
@@ -88,10 +93,28 @@ def _row_partials_layout(lin, n_warps):
     )
 
 
+@gluon.constexpr_function
+def _row_partials_repl_layout(lin, n_warps):
+    """[BM, NW] per-warp row partials replicated into every warp: each warp
+    holds all of them (zero warp bases), so a reduce over both dims stays
+    in-warp and yields a program-uniform scalar. 64 rows over the 64 lanes."""
+    bm = lin.shape[0]
+    reg = [[0, 1 << i] for i in range(n_warps.bit_length() - 1)]
+    lane = [[1 << i, 0] for i in range(6)]
+    reg += [[1 << i, 0] for i in range(6, bm.bit_length() - 1)]
+    warp = [[0, 0] for _ in lin.warp_bases]
+    return gl.DistributedLinearLayout(
+        reg_bases=reg,
+        lane_bases=lane,
+        warp_bases=warp,
+        block_bases=[],
+        shape=[bm, n_warps],
+    )
+
+
 @gluon.jit
-def _row_reduce_lds(cfg, x, red_smem, IS_MAX: gl.constexpr):
-    """Row max or sum across the key warps through red_smem: one barrier,
-    and gl.reduce's summation order."""
+def _row_partials(cfg, x, IS_MAX: gl.constexpr):
+    """Per-key-warp row max / sum of an MFMA-layout [BM, BK] tile (in-warp)."""
     NW: gl.constexpr = cfg.N_WARPS
     BM: gl.constexpr = cfg.BLOCK_M
     BK: gl.constexpr = cfg.BLOCK_K
@@ -111,7 +134,16 @@ def _row_reduce_lds(cfg, x, red_smem, IS_MAX: gl.constexpr):
             part = _rmax(_rmax(x4, 3), 1)
         else:
             part = gl.sum(gl.sum(x4, axis=3), axis=1)
-    red_smem.store(part)
+    return part
+
+
+@gluon.jit
+def _row_partials_finish(cfg, red_smem, IS_MAX: gl.constexpr):
+    """Read the per-warp partials stored by _row_partials back and reduce them."""
+    NW: gl.constexpr = cfg.N_WARPS
+    lin: gl.constexpr = gl.to_linear_layout(
+        cfg.qk_layout, [cfg.BLOCK_M, cfg.BLOCK_K]
+    )
     LD: gl.constexpr = _row_partials_layout(lin, NW)
     allp = red_smem.load(LD)
     if IS_MAX:
@@ -119,6 +151,36 @@ def _row_reduce_lds(cfg, x, red_smem, IS_MAX: gl.constexpr):
     else:
         r = gl.sum(allp, axis=1)
     return gl.convert_layout(r, gl.SliceLayout(1, cfg.qk_layout))
+
+
+@gluon.jit
+def _row_reduce_lds(cfg, x, red_smem, IS_MAX: gl.constexpr):
+    """Row max or sum across the key warps through red_smem: one barrier,
+    and gl.reduce's summation order."""
+    red_smem.store(_row_partials(cfg, x, IS_MAX))
+    return _row_partials_finish(cfg, red_smem, IS_MAX)
+
+
+@gluon.jit
+def _softmax_pv_shared(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem):
+    """Exact online-softmax step + PV where the row-sum partials and P share
+    one LDS barrier (separate buffers, so the max read does not fence them)."""
+    neg_inf = float("-inf")
+    red_max.store(_row_partials(cfg, S, True))
+    m_block = _row_partials_finish(cfg, red_max, True) * qk_scale
+    m_new = _max2(m_i, m_block)
+    m_new = gl.where(m_new > neg_inf, m_new, 0.0)
+    p = gl.exp2(S * qk_scale - m_new[:, None])
+    alpha = gl.exp2(m_i - m_new)
+    red_sum.store(_row_partials(cfg, p, False))
+    p_smem.store(p.to(gl.bfloat16))
+    l_new = l_i * alpha + _row_partials_finish(cfg, red_sum, False)
+    p_dot = p_smem.load(cfg.p_layout)
+    v = kv_smem.load(cfg.v_layout)
+    alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
+    acc = acc * alpha_pv[:, None]
+    acc = gl.amd.cdna4.mfma(p_dot, v, acc)
+    return m_new, l_new, acc
 
 
 @gluon.jit
@@ -1319,6 +1381,72 @@ def _qkpv_lds(
                 :, None
             ]
         S = gl.where(col_mask, S, neg_inf)
+    # DSV4 64-head programs: explicit P buffer so P and the row-sum partials
+    # share one barrier, and a lazy softmax (stale reference max) on every tile
+    # past a segment's first.
+    LAZY: gl.constexpr = (
+        (red_smem is not None)
+        and cfg.BLOCK_M == 64
+        and (not cfg.FP8_MFMA)
+        and (not cfg.ASYNC_LDS)
+        and seg.fmt.KIND == "fp8_dsv4_mla"
+    )
+    if LAZY:
+        BM: gl.constexpr = cfg.BLOCK_M
+        red_max = red_smem.slice(0, BM)
+        red_sum = gl.allocate_shared_memory(
+            gl.float32,
+            [BM, cfg.N_WARPS],
+            gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0]),
+        )
+        p_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [BM, cfg.BLOCK_K],
+            gl.PaddedSharedLayout.with_identity_for(
+                [[cfg.BLOCK_K, 8]], [BM, cfg.BLOCK_K], [1, 0]
+            ),
+        )
+        if k_start == 0:
+            # A segment's first tile: exact step (m_i may be -inf, or below
+            # this segment's scores).
+            m_new, l_new, acc = _softmax_pv_shared(
+                cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+            )
+        else:
+            # Lazy step against the stale max m_i: P, its row sums and the
+            # per-warp row max excess all go through one barrier, and acc is
+            # left unscaled unless some row's max grew past 2^LAZY_T.
+            x = S * qk_scale - m_i[:, None]
+            p = gl.exp2(x)
+            red_max.store(_row_partials(cfg, x, True))
+            red_sum.store(_row_partials(cfg, p, False))
+            p_smem.store(p.to(gl.bfloat16))
+            lin: gl.constexpr = gl.to_linear_layout(cfg.qk_layout, [BM, cfg.BLOCK_K])
+            REPL: gl.constexpr = _row_partials_repl_layout(lin, cfg.N_WARPS)
+            dall = red_max.load(REPL)
+            # NaN (m_i = -inf with masked scores) and +inf fail this test.
+            dmax = _rmax(_rmax(dall, 1), 0)
+            if dmax <= LAZY_OVF:
+                p_dot = p_smem.load(cfg.p_layout)
+                v = kv_smem.load(cfg.v_layout)
+                l_new = l_i + _row_partials_finish(cfg, red_sum, False)
+                m_new = m_i
+                acc = gl.amd.cdna4.mfma(p_dot, v, acc)
+                if dmax > LAZY_T:
+                    # Rebase after the MFMA: P was valid against m_i.
+                    d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
+                    alpha = gl.exp2(-d)
+                    m_new = m_i + d
+                    l_new = l_new * alpha
+                    alpha_pv = gl.convert_layout(
+                        alpha, gl.SliceLayout(1, cfg.pv_layout)
+                    )
+                    acc = acc * alpha_pv[:, None]
+            else:
+                m_new, l_new, acc = _softmax_pv_shared(
+                    cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
+                )
+        return m_new, l_new, acc
     # Online softmax in the base-2 exponent domain; m_i carries qk_scale
     # (= scale * log2e [* k_scale for "fp8_scalar"]). max commutes with a positive
     # scale, so scale the row max instead of every element of S; what is left,
