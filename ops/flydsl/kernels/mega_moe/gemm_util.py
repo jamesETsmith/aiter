@@ -174,6 +174,20 @@ class ATileLoader:
         total_chunks = self._sort_block_m * chunks_per_row
         self._chunks = []
         self._dma_rows = []
+        self.indexed_srcs = None
+        if const_expr(self._indexed_input):
+            # Every lane loads its own row's source key, all rounds back to back before any use: a lane-0 load
+            # plus broadcast is a branch per round, which serialized one memory round trip per round.
+            words = []
+            for c in range_constexpr(0, total_chunks, self._total_threads):
+                row = (fx.Int32(c) + fx.Int32(self._tx)) // fx.Int32(chunks_per_row)
+                if const_expr(total_chunks % self._total_threads):
+                    row = (row < fx.Int32(self._sort_block_m)).select(
+                        row, fx.Int32(self._sort_block_m - 1)
+                    )
+                words.append(self._row_map_rsrc[tile_row_base_i32 + row])
+            # (rows per round geometry, words): AScaleLoader.stage reuses them when its slot->row map matches.
+            self.indexed_srcs = (chunks_per_row, self._total_threads, self._sort_block_m, words)
         for c in range_constexpr(0, total_chunks, self._total_threads):
             lin = fx.Int32(c) + fx.Int32(self._tx)
             row = lin // fx.Int32(chunks_per_row)
@@ -190,15 +204,7 @@ class ATileLoader:
                 self._dma_rows.append(mapped_byte)
             source_row = row
             if const_expr(self._indexed_input):
-                # One 16-lane subgroup copies one 256-byte K slice of a row.
-                # Load its source key once and broadcast it within the wave.
-                lane = self._tx & fx.Int32(63)
-                packed = _load_row_map_subgroup(
-                    self._row_map_rsrc,
-                    tile_row_base_i32 + row,
-                    lane,
-                    chunks_per_row,
-                )
+                packed = self.indexed_srcs[3][len(self._chunks)]
                 source_row = packed & fx.Int32(0xFFFFFF)
             row_byte = source_row * fx.Int32(self._row_bytes)
             if const_expr(self._swizzle):
@@ -514,6 +520,14 @@ class AScaleLoader:
                 fx.Int32,
                 unit_elems=4,
             )
+            self._store_group(lds_ascale, lin, v)
+
+        self._stage_body(lds_ascale, tile_row_base_i32, row_map, valid_rows_i32, srcs, copy_group, n16, row_chunks)
+
+    def _store_group(self, lds_ascale, lin, v):
+        """Write one loaded 16-byte scale chunk (chunk ``lin`` of the tile) to LDS."""
+        row_chunks = self._n_scale // 16
+        if const_expr(True):
             if const_expr(self._packed):
                 # Chunk c of row r holds the scales of K-steps 2c and 2c+1; byte j goes to K-step 2c + j // 8,
                 # lane (j % 4) * 16 + r % 16, byte (r // 16) % 2 + 2 * ((j // 4) % 2) of group r // 32's word.
@@ -548,6 +562,8 @@ class AScaleLoader:
                     fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32), fragment, dst
                 )
 
+    def _stage_body(self, lds_ascale, tile_row_base_i32, row_map, valid_rows_i32, srcs, copy_group, n16, row_chunks):
+        base = tile_row_base_i32 * fx.Int32(self._n_scale)
         if const_expr(row_map is not None):
             assert not self._indexed_input
 
@@ -578,6 +594,39 @@ class AScaleLoader:
             # model_dim > 8192.
             padded_groups_per_row = max(16, groups_per_row)
             indexed_slots = self._sort_block_m * padded_groups_per_row
+            if const_expr(
+                srcs is not None
+                and srcs[:3] == (padded_groups_per_row, self._total_threads, self._sort_block_m)
+            ):
+                # The A loader's per-round source keys (same slot -> row map). All scale loads issue before
+                # the first LDS write, so the stage costs one round trip instead of two per round.
+                words = srcs[3]
+                staged = []
+                for i, c in enumerate(range_constexpr(0, indexed_slots, self._total_threads)):
+                    slot = fx.Int32(c) + fx.Int32(self._tx)
+                    row = slot // fx.Int32(padded_groups_per_row)
+                    group = slot % fx.Int32(padded_groups_per_row)
+                    valid = group < fx.Int32(groups_per_row)
+                    if const_expr(indexed_slots % self._total_threads):
+                        valid = valid & (slot < fx.Int32(indexed_slots))
+                    group_c = valid.select(group, fx.Int32(0))
+                    source_row = words[i] & fx.Int32(0xFFFFFF)
+                    v = buf_copy_load(
+                        self._rsrc,
+                        source_row * fx.Int32(groups_per_row) + group_c,
+                        fx.Int32,
+                        unit_elems=4,
+                    )
+                    staged.append((valid, row * fx.Int32(groups_per_row) + group_c, v))
+                for valid, lin, v in staged:
+
+                    @flyc.jit
+                    def store_slot(ok):
+                        if ok:
+                            self._store_group(lds_ascale, lin, v)  # noqa: B023
+
+                    store_slot(valid)
+                return
 
             @flyc.jit
             def copy_indexed_slot(slot: fx.Int32):

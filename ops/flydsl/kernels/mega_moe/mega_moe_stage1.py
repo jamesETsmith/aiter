@@ -7,8 +7,8 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import T
+from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr.typing import T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
@@ -535,7 +535,11 @@ def compile_mega_moe_stage1(
         tib_rsrc = ptr_buf_tensor(
             _disp_ptr(DispatchSlot.TILE_INPUT_BASE), fx.Int32
         )
-        srcmap_rsrc = ptr_buf_tensor(_disp_ptr(DispatchSlot.SRCMAP), fx.Int32)
+        # The pointer is wave-uniform but loaded into VGPRs: without readfirstlane every srcmap load became a
+        # waterfall loop over a VGPR buffer descriptor.
+        srcmap_rsrc = ptr_buf_tensor(
+            fx.Int64(rocdl.readfirstlane(T.i64, as_ir_value(_disp_ptr(DispatchSlot.SRCMAP)))), fx.Int32
+        )
         expert_rsrc = ptr_buf_tensor(fx.get_iter(expert_ids), fx.Int32)
         nv_rsrc = ptr_buf_tensor(fx.get_iter(num_valid_ids), fx.Int32)
         scale_cols = (inter_dim // 32 + 7) // 8 * 8

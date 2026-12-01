@@ -55,6 +55,13 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     if const_expr(indirect_input):
         tile_input_base = tib_rsrc[m_tile]
     b_row = sched.gate_base_row(expert) + n_tile_base
+    # Step-0 B / B-scale go out first: they depend only on the expert, and the A-scale stage's ds_writes drain
+    # vmcnt in order, so issuing them after it cost a whole extra memory round trip before the first MFMA.
+    b0_early = None
+    sb0_early = None
+    if const_expr(pipe_weights and async_a_copy):
+        b0_early = b_loader.load_step(b_row, fx.Int32(0))
+        sb0_early = b_scale.load_step(b_row, fx.Int32(0))
     if const_expr(row_map is not None):
         # The rows sit in the token-row region; row_map["wait"] returns once every row of the tile landed.
         assert not indirect_input
@@ -80,16 +87,16 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
         if const_expr(row_map is not None):
             a_scale.stage(a_scale_lds, tile_row_base, row_map, None, s_srcs)
         else:
-            a_scale.stage(a_scale_lds, tile_input_base)
+            a_scale.stage(a_scale_lds, tile_input_base, srcs=a_gather.indexed_srcs)
         wait_lds_barrier(0 if async_a_copy else 63)
-        b0 = b_loader.load_step(b_row, fx.Int32(0))
+        if const_expr(async_a_copy):
+            b0 = b0_early
+        else:
+            b0 = b_loader.load_step(b_row, fx.Int32(0))
         init = [mfma.zero_value for _ in range(N_ACC)]
         init += [h for ni_list in b0 for h in ni_list]
         if const_expr(async_a_copy):
-            init += b_scale.load_step(
-                b_row,
-                fx.Int32(0),
-            )
+            init += sb0_early
             init += a_scale.load_step(
                 a_scale_lds,
                 fx.Int32(0),
