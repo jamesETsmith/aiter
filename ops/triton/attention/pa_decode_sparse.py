@@ -65,6 +65,8 @@ _PREFILL_MIN_ROWS = 2048
 # 152 KB of LDS already holds one workgroup per CU.
 _DSV4_PERSIST = True
 _DSV4_PERSIST_WG_PER_CU = 1
+# LLVM function attributes for the persistent dsv4 instance ("" = backend default).
+_DSV4_PERSIST_SCHED = "amdgpu-sched-strategy=max-ilp"
 
 # Split-K cap
 _MAX_SPLITS = 64
@@ -1038,6 +1040,12 @@ def _pa_decode_sparse_gfx950_gluon(
             "persist_stride": grid[0],
             "PERSIST": True,
         }
+        if _DSV4_PERSIST_SCHED:
+            # The default max-occupancy scheduler issues every QK operand read
+            # just-in-time (lgkmcnt(1) before each MFMA); max-ilp keeps more
+            # reads in flight. Fits in 256 VGPRs with 0 spills only with the
+            # single-producer lazy PV. Measured on case_01: 2.203 -> 2.150 ms.
+            persist_kw["llvm_fn_attrs"] = _DSV4_PERSIST_SCHED
     _sparse_mla_gfx950[grid](
         q,
         cache,

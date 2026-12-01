@@ -200,13 +200,19 @@ def _softmax_pv_lazy(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum,
     dall = red_max.load(REPL)
     # NaN (m_i = -inf with masked scores) and +inf fail this test.
     dmax = _rmax(_rmax(dall, 1), 0)
-    if dmax <= LAZY_OVF:
-        p_dot = p_smem.load(cfg.p_layout)
-        v = kv_smem.load(cfg.v_layout)
-        l_new = l_i + _row_partials_finish(cfg, red_sum, False)
-        m_new = m_i
-        acc = gl.amd.cdna4.mfma(p_dot, v, acc)
-        if dmax > LAZY_T:
+    ovf = not (dmax <= LAZY_OVF)
+    p_dot = p_smem.load(cfg.p_layout)
+    if ovf:
+        # Overflow: the hot MFMA adds 0 * V (acc is unchanged), then the tile
+        # is redone exactly below. Keeping one acc producer on the hot path
+        # spares the loop-carried acc copies a second MFMA site costs.
+        p_dot = gl.zeros_like(p_dot)
+    v = kv_smem.load(cfg.v_layout)
+    acc = gl.amd.cdna4.mfma(p_dot, v, acc)
+    m_new = m_i
+    l_new = l_i + _row_partials_finish(cfg, red_sum, False)
+    if dmax > LAZY_T:
+        if dmax <= LAZY_OVF:
             # Rebase after the MFMA: P was valid against m_i.
             d = gl.maximum(_row_partials_finish(cfg, red_max, True), 0.0)
             alpha = gl.exp2(-d)
@@ -214,7 +220,7 @@ def _softmax_pv_lazy(cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum,
             l_new = l_new * alpha
             alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, cfg.pv_layout))
             acc = acc * alpha_pv[:, None]
-    else:
+    if ovf:
         m_new, l_new, acc = _softmax_pv_shared(
             cfg, S, m_i, l_i, acc, qk_scale, kv_smem, red_max, red_sum, p_smem
         )
