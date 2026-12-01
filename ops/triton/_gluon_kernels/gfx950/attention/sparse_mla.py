@@ -330,6 +330,26 @@ def _split_ax(x, AXIS: gl.constexpr):
 
 
 @gluon.jit
+def _join2(a, b, layout: gl.constexpr):
+    """Inverse of _split2: two [A, B] -> [A, 2B] (a = columns [0, B)) in layout.
+    Stays in-lane when the joined column bit is a register repeat of layout,
+    but join interleaves elements, so sub-dword types pay a v_perm repack
+    (bf16: cheap; u8: measured +9% on DSV4_BIG when the gather was joined)."""
+    j = gl.join(a, b).permute(0, 2, 1).reshape(a.shape[0], 2 * a.shape[1])
+    return gl.convert_layout(j, layout)
+
+
+@gluon.jit
+def _join8(b0, b1, b2, b3, b4, b5, b6, b7, layout: gl.constexpr):
+    """Eight [A, B] column blocks -> [A, 8B] in layout (see _join2)."""
+    return _join2(
+        _join2(_join2(b0, b1, layout), _join2(b2, b3, layout), layout),
+        _join2(_join2(b4, b5, layout), _join2(b6, b7, layout), layout),
+        layout,
+    )
+
+
+@gluon.jit
 def _scaled_upcast_asm(x16, e_u8, W8: gl.constexpr, out_l: gl.constexpr):
     """[BLOCK_K, W8/2] int16 (4 packed fp8) + raw E8M0 byte -> [BLOCK_K, W8] bf16.
 
@@ -1284,6 +1304,41 @@ def _stage(cfg, seg, x_u8, sc, k_rope, kv_smem, rope_smem):
         kv_smem.store(x_u8.to(gl.float8e4nv, bitcast=True))
         if cfg.ROPE_SEPARATE:
             rope_smem.store(k_rope.to(gl.float8e4nv, bitcast=True))
+    elif fmt.KIND == "fp8_dsv4_mla" and sc.shape[1] != x_u8.shape[1]:
+        # Block-major tile from _dsv4_gather (BM): raw [BLOCK_K, 8] exponents,
+        # x_u8's 8 column blocks are per-lane register repeats. Blocks 0-6 are
+        # nope, block 7 is replaced by the rope, and the whole row goes to LDS
+        # in one store (no rope-over-garbage WAW, no dequant of block 7).
+        rl: gl.constexpr = cfg.gather_rope_l
+        scw = _widen_scales(sc, rl, sc.shape[1], x_u8.shape[1])
+        x0, x1 = _split2(x_u8)
+        s0, s1 = _split2(scw)
+        x00, x01 = _split2(x0)
+        s00, s01 = _split2(s0)
+        x10, x11 = _split2(x1)
+        s10, s11 = _split2(s1)
+        y0, y1 = _split2(x00)
+        t0, t1 = _split2(s00)
+        y2, y3 = _split2(x01)
+        t2, t3 = _split2(s01)
+        y4, y5 = _split2(x10)
+        t4, t5 = _split2(s10)
+        y6, _y7 = _split2(x11)
+        t6, _t7 = _split2(s11)
+        F8: gl.constexpr = gl.float8e4nv
+        BF: gl.constexpr = gl.bfloat16
+        row = _join8(
+            gl.amd.cdna4.scaled_upcast(y0.to(F8, bitcast=True), t0, BF),
+            gl.amd.cdna4.scaled_upcast(y1.to(F8, bitcast=True), t1, BF),
+            gl.amd.cdna4.scaled_upcast(y2.to(F8, bitcast=True), t2, BF),
+            gl.amd.cdna4.scaled_upcast(y3.to(F8, bitcast=True), t3, BF),
+            gl.amd.cdna4.scaled_upcast(y4.to(F8, bitcast=True), t4, BF),
+            gl.amd.cdna4.scaled_upcast(y5.to(F8, bitcast=True), t5, BF),
+            gl.amd.cdna4.scaled_upcast(y6.to(F8, bitcast=True), t6, BF),
+            k_rope,
+            rl,
+        )
+        kv_smem.store(row)
     else:
         _deq_store_tile(x_u8, sc, kv_smem, cfg, fmt)
         if fmt.KIND == "fp8_dsv4_mla":
@@ -1937,74 +1992,127 @@ def _dsv4_gather(
         valid = k_start + k_rng_col < seg_hi
     # carried as i32: a loop-carried i1 vector is repacked every iteration
     valid = valid.to(gl.int32)
-    bg, pg = _split_slot_pow2(cfg, s_g, SHIFT)
     bgr, pgr = _split_slot_pow2(cfg, s_r, SHIFT)
-    nope_row = bg * cs0 + pg * fmt.TOK_U8
-    scl_row = bg * cs0 + (fmt.TOK_U8 << SHIFT) + pg * fmt.SCL_TRAILER_U8
-    # Scales first (vmcnt counts in order), as the dwords holding each exponent
-    # byte (_dsv4_scales extracts it; carried i8 would be repacked).
-    if fmt.NARROW_SCALE and not fmt.USE_BUFFER_LOAD and cfg.SCL_DWORD:
-        cols = gl.arange(0, fmt.NG, layout=gl.SliceLayout(0, fmt.scl_l))
-        rows = gl.convert_layout(scl_row, gl.SliceLayout(1, fmt.scl_l))
-        p32 = cache_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
-        sc = gl.load(
-            p32 + ((rows[:, None] + (cols & -4)[None, :]) >> 2),
-            cache_modifier=cfg.GATHER_CACHE,
+    # Block-major tile (DSV4_BIG): see _stage. Rows, mask and offsets all come
+    # from the rope slot ids, already in gather_rope_l's row slice.
+    BM: gl.constexpr = (
+        MG
+        and fmt.DEQ == "upcast"
+        and not cfg.FP8_MFMA
+        and cfg.KV_DIM == 512
+        and cfg.ROPE_DIM == 64
+        and fmt.NOPE_DIM == 448
+        and cfg.BLOCK_K == 64
+        and cfg.NUM_WARPS == 8
+        and fmt.SCL_TRAILER_U8 == 8
+    )
+    if BM:
+        rl: gl.constexpr = cfg.gather_rope_l
+        row_r = bgr * cs0 + pgr * fmt.TOK_U8
+        scl_r = bgr * cs0 + (fmt.TOK_U8 << SHIFT) + pgr * fmt.SCL_TRAILER_U8
+        # Raw [BLOCK_K, 8] exponent bytes, one 8 B load per lane (byte 7 is the
+        # trailer's pad); _stage widens them in registers.
+        sc3_l: gl.constexpr = gl.BlockedLayout(
+            [1, 8, 8], [8, 1, 8], [cfg.NUM_WARPS, 1, 1], [2, 1, 0]
         )
-    elif fmt.NARROW_SCALE and not fmt.USE_BUFFER_LOAD:
-        # pitch not 4-aligned: byte loads
-        sc = _scale_load(
-            cache_ptr,
-            scl_row,
-            scl_row,
-            fmt.USE_BUFFER_LOAD,
-            cfg.gather_l,
-            fmt.scl_l,
-            fmt.NG,
-            cfg.KV_DIM,
-            False,
-            127,
-            CACHE=cfg.GATHER_CACHE,
-            RAW=True,
-        )
-    else:
+        sc_l: gl.constexpr = gl.SliceLayout(2, sc3_l)
+        sc_rows: gl.constexpr = gl.SliceLayout(1, sc_l)
         sc = _cache_load(
             cache_ptr,
-            scl_row,
-            offs_full // 64,
-            fmt.USE_BUFFER_LOAD,
-            mask=m_g,
+            gl.convert_layout(scl_r, sc_rows, assert_trivial=True),
+            gl.arange(0, 8, layout=gl.SliceLayout(0, sc_l)),
+            True,
+            mask=gl.convert_layout(v_r, sc_rows, assert_trivial=True)[:, None],
             CACHE=cfg.GATHER_CACHE,
         )
-    if fmt.DEQ == "asm":
-        # _scaled_upcast_asm reads the same bytes as int16 (4 packed fp8 per VGPR).
-        offs_full16 = gl.arange(
-            0, cfg.KV_DIM // 2, layout=gl.SliceLayout(0, cfg.gather16_l)
-        )
+        # One load of the whole row in rl: each 64-column block is a register
+        # repeat, so _stage's block splits are renames. Block 7 (the rope's
+        # first bytes) is never consumed, so LLVM drops its loads (unless
+        # PREFETCH carries the tile across iterations).
         x_u8 = _cache_load(
+            cache_ptr,
+            row_r,
+            gl.arange(0, cfg.KV_DIM, layout=gl.SliceLayout(0, rl)),
+            True,
+            mask=m_r,
+            CACHE=cfg.GATHER_CACHE,
+        )
+        k_rope = _cache_load(
             seg.alt_ptr,
-            gl.convert_layout(nope_row >> 1, gl.SliceLayout(1, cfg.gather16_l)),
-            offs_full16,
+            bgr * (cs0 // 2) + pgr * fmt.TOK_U16 + fmt.ROPE_U16_OFF,
+            offs_rope,
             fmt.USE_BUFFER_LOAD,
+            mask=m_r,
             CACHE=cfg.GATHER_CACHE,
         )
     else:
-        x_u8 = _cache_load(
-            cache_ptr,
-            nope_row,
-            offs_full,
+        bg, pg = _split_slot_pow2(cfg, s_g, SHIFT)
+        nope_row = bg * cs0 + pg * fmt.TOK_U8
+        scl_row = bg * cs0 + (fmt.TOK_U8 << SHIFT) + pg * fmt.SCL_TRAILER_U8
+        # Scales first (vmcnt counts in order), as the dwords holding each exponent
+        # byte (_dsv4_scales extracts it; carried i8 would be repacked).
+        if fmt.NARROW_SCALE and not fmt.USE_BUFFER_LOAD and cfg.SCL_DWORD:
+            cols = gl.arange(0, fmt.NG, layout=gl.SliceLayout(0, fmt.scl_l))
+            rows = gl.convert_layout(scl_row, gl.SliceLayout(1, fmt.scl_l))
+            p32 = cache_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+            sc = gl.load(
+                p32 + ((rows[:, None] + (cols & -4)[None, :]) >> 2),
+                cache_modifier=cfg.GATHER_CACHE,
+            )
+        elif fmt.NARROW_SCALE and not fmt.USE_BUFFER_LOAD:
+            # pitch not 4-aligned: byte loads
+            sc = _scale_load(
+                cache_ptr,
+                scl_row,
+                scl_row,
+                fmt.USE_BUFFER_LOAD,
+                cfg.gather_l,
+                fmt.scl_l,
+                fmt.NG,
+                cfg.KV_DIM,
+                False,
+                127,
+                CACHE=cfg.GATHER_CACHE,
+                RAW=True,
+            )
+        else:
+            sc = _cache_load(
+                cache_ptr,
+                scl_row,
+                offs_full // 64,
+                fmt.USE_BUFFER_LOAD,
+                mask=m_g,
+                CACHE=cfg.GATHER_CACHE,
+            )
+        if fmt.DEQ == "asm":
+            # _scaled_upcast_asm reads the same bytes as int16 (4 packed fp8 per VGPR).
+            offs_full16 = gl.arange(
+                0, cfg.KV_DIM // 2, layout=gl.SliceLayout(0, cfg.gather16_l)
+            )
+            x_u8 = _cache_load(
+                seg.alt_ptr,
+                gl.convert_layout(nope_row >> 1, gl.SliceLayout(1, cfg.gather16_l)),
+                offs_full16,
+                fmt.USE_BUFFER_LOAD,
+                CACHE=cfg.GATHER_CACHE,
+            )
+        else:
+            x_u8 = _cache_load(
+                cache_ptr,
+                nope_row,
+                offs_full,
+                fmt.USE_BUFFER_LOAD,
+                mask=m_g,
+                CACHE=cfg.GATHER_CACHE,
+            )
+        k_rope = _cache_load(
+            seg.alt_ptr,
+            bgr * (cs0 // 2) + pgr * fmt.TOK_U16 + fmt.ROPE_U16_OFF,
+            offs_rope,
             fmt.USE_BUFFER_LOAD,
-            mask=m_g,
+            mask=m_r,
             CACHE=cfg.GATHER_CACHE,
         )
-    k_rope = _cache_load(
-        seg.alt_ptr,
-        bgr * (cs0 // 2) + pgr * fmt.TOK_U16 + fmt.ROPE_U16_OFF,
-        offs_rope,
-        fmt.USE_BUFFER_LOAD,
-        mask=m_r,
-        CACHE=cfg.GATHER_CACHE,
-    )
     return x_u8, sc, k_rope, valid
 
 
