@@ -872,11 +872,21 @@ def _deq_store_tile(x_u8, sc, kv_smem, cfg, fmt):
 
 
 @gluon.jit
-def _read_slots_at(cfg, base, off):
+def _read_slots_at(cfg, base, off, mask=None):
     """Slot ids base[off], base = indices_ptr + the segment's start."""
-    if cfg.IDX_BUFFER_LOAD:
-        return gl.amd.cdna4.buffer_load(ptr=base, offsets=off, cache=cfg.IDX_CACHE)
-    return gl.load(base + off, cache_modifier=cfg.IDX_CACHE)
+    if mask is None:
+        if cfg.IDX_BUFFER_LOAD:
+            r = gl.amd.cdna4.buffer_load(ptr=base, offsets=off, cache=cfg.IDX_CACHE)
+        else:
+            r = gl.load(base + off, cache_modifier=cfg.IDX_CACHE)
+    else:
+        if cfg.IDX_BUFFER_LOAD:
+            r = gl.amd.cdna4.buffer_load(
+                ptr=base, offsets=off, mask=mask, other=0, cache=cfg.IDX_CACHE
+            )
+        else:
+            r = gl.load(base + off, mask=mask, other=0, cache_modifier=cfg.IDX_CACHE)
+    return r
 
 
 @gluon.jit
@@ -1830,10 +1840,33 @@ def _staged_segment(
 
 
 @gluon.jit
-def _dsv4_slot_ids(cfg, base, k_start, seg_hi, k_rng_slot, k_rng_rope, k_rng_col):
+def _dsv4_slot_ids(
+    cfg,
+    base,
+    k_start,
+    seg_hi,
+    k_rng_slot,
+    k_rng_rope,
+    k_rng_col,
+    GUARD: gl.constexpr = False,
+):
     """Slot ids of one tile in every layout it uses, in one round trip.
 
-    Clamped into range like _slots; the score mask drops the duplicates."""
+    Clamped into range like _slots; the score mask drops the duplicates.
+    GUARD: the segment may be empty (seg_hi == 0); then nothing is read and
+    the ids are 0 (the caller walks no tile with them)."""
+    if GUARD:
+        last = gl.maximum(seg_hi - 1, 0)
+        o_g = gl.minimum(k_start + k_rng_slot, last)
+        o_r = gl.minimum(k_start + k_rng_rope, last)
+        s_g = _read_slots_at(cfg, base, o_g, o_g < seg_hi)
+        s_r = _read_slots_at(cfg, base, o_r, o_r < seg_hi)
+        if cfg.HAS_INVALID:
+            o_c = gl.minimum(k_start + k_rng_col, last)
+            s_c = _read_slots_at(cfg, base, o_c, o_c < seg_hi)
+        else:
+            s_c = k_rng_col  # unread
+        return s_g, s_r, s_c
     last = seg_hi - 1
     s_g = _read_slots_at(cfg, base, gl.minimum(k_start + k_rng_slot, last))
     s_r = _read_slots_at(cfg, base, gl.minimum(k_start + k_rng_rope, last))
@@ -2007,8 +2040,10 @@ def _dsv4_segment(
     red_smem=None,
     PREFETCH: gl.constexpr = False,
     MASKED: gl.constexpr = False,
+    ids0=None,
 ):
-    """The fp8_dsv4_mla walk (UNI_TILE). A tile's slot ids are read a tile ahead
+    """The fp8_dsv4_mla walk (UNI_TILE). ids0, if given, are tile lo's slot ids
+    already read (the kernel issues them in the Q load's shadow). A tile's slot ids are read a tile ahead
     of its gathers; PREFETCH also issues the gathers a tile ahead, after staging
     the current tile, so the in-flight tile needs no back-edge copy."""
     BK: gl.constexpr = cfg.BLOCK_K
@@ -2025,7 +2060,10 @@ def _dsv4_segment(
     n = (hi - lo + BK - 1) // BK
     if n > 0:
         base = seg.indices_ptr + seg.seg_start
-        ids = _dsv4_slot_ids(cfg, base, lo, hi, k_rng_slot, k_rng_rope, k_rng_col)
+        if ids0 is None:
+            ids = _dsv4_slot_ids(cfg, base, lo, hi, k_rng_slot, k_rng_rope, k_rng_col)
+        else:
+            ids = ids0
         if PREFETCH:
             ids1 = _dsv4_slot_ids(
                 cfg, base, lo + BK, hi, k_rng_slot, k_rng_rope, k_rng_col
@@ -2141,6 +2179,7 @@ def _segment(
     red_smem,
     DSV4_PREFETCH: gl.constexpr,
     DSV4_MASKED: gl.constexpr = False,
+    ids0=None,
 ):
     """Walk keys [lo, hi) of one segment with its format's walk."""
     if seg.fmt.KIND == "fp8_dsv4_mla":
@@ -2162,6 +2201,7 @@ def _segment(
             red_smem,
             DSV4_PREFETCH,
             DSV4_MASKED,
+            ids0,
         )
     elif cfg.ASYNC_LDS:
         m_i, l_i, acc = _async_segment(
@@ -2644,6 +2684,35 @@ def _sparse_mla(
     q = gl.amd.cdna4.buffer_load(
         ptr=q_ptr, offsets=q_off, mask=h_mask_q[:, None], other=0.0, cache=Q_CACHE
     )
+    if DSV4_BIG:
+        # Both segments' tile-0 slot ids (lo = 0, no split) issue in the Q
+        # load's shadow, ahead of the Q LDS store's wait, instead of after it.
+        h_k_slot = gl.arange(0, BLOCK_K, layout=cfg.slot_l)
+        h_k_rope = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(1, cfg.gather_rope_l))
+        h_k_col = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, cfg.qk_layout))
+        main_ids0 = _dsv4_slot_ids(
+            cfg,
+            main_indices_ptr + main_start,
+            0,
+            main_len,
+            h_k_slot,
+            h_k_rope,
+            h_k_col,
+            True,
+        )
+        extra_ids0 = _dsv4_slot_ids(
+            cfg,
+            extra_indices_ptr + extra_start,
+            0,
+            extra_len,
+            h_k_slot,
+            h_k_rope,
+            h_k_col,
+            True,
+        )
+    else:
+        main_ids0 = None
+        extra_ids0 = None
     if FP8_MFMA and not Q_FP8:
         # bf16 q: quantize here, one e4m3 scale for this program's whole Q tile
         # (nope and rope), so the fold below is one extra factor on qk_scale.
@@ -2813,6 +2882,7 @@ def _sparse_mla(
         red_smem,
         DSV4_PREFETCH,
         DSV4_BIG,
+        main_ids0,
     )
 
     if HAS_EXTRA:
@@ -2852,6 +2922,7 @@ def _sparse_mla(
             red_smem,
             DSV4_PREFETCH,
             DSV4_BIG,
+            extra_ids0,
         )
 
     if FP8_MFMA:
