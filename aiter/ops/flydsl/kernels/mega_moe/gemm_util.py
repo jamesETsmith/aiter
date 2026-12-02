@@ -170,6 +170,14 @@ class ATileLoader:
         total_chunks = self._sort_block_m * chunks_per_row
         self._chunks = []
         self._dma_rows = []
+        idx_words = []
+        if const_expr(self._indexed_input):
+            # Every lane loads its own row's source key directly (the 16 lanes of a row coalesce into one dword
+            # read), all rounds in one unconditional batch: one memory round trip instead of a branch + load +
+            # shuffle chain per round.
+            for c in range_constexpr(0, total_chunks, self._total_threads):
+                row_c = (fx.Int32(c) + fx.Int32(self._tx)) // fx.Int32(chunks_per_row)
+                idx_words.append(self._row_map_rsrc[tile_row_base_i32 + row_c])
         for c in range_constexpr(0, total_chunks, self._total_threads):
             lin = fx.Int32(c) + fx.Int32(self._tx)
             row = lin // fx.Int32(chunks_per_row)
@@ -183,16 +191,7 @@ class ATileLoader:
                 self._dma_rows.append(mapped_byte)
             source_row = row
             if const_expr(self._indexed_input):
-                # One 16-lane subgroup copies one 256-byte K slice of a row.
-                # Load its source key once and broadcast it within the wave.
-                lane = self._tx & fx.Int32(63)
-                packed = _load_row_map_subgroup(
-                    self._row_map_rsrc,
-                    tile_row_base_i32 + row,
-                    lane,
-                    chunks_per_row,
-                )
-                source_row = packed & fx.Int32(0xFFFFFF)
+                source_row = idx_words[len(self._chunks)] & fx.Int32(0xFFFFFF)
             row_byte = source_row * fx.Int32(self._row_bytes)
             if const_expr(self._swizzle):
                 col_i32 = chunk * 4
@@ -465,7 +464,9 @@ class AScaleLoader:
     ):
         # packed: LDS dword (s * n_groups + g) * 64 + lane is that lane's load_step word of group g at K-step s.
         self._packed = packed
-        assert not (packed and indexed_input)
+        # Packed staging places a 16-byte chunk by lin = row * (n_scale // 16) + chunk; the indexed gather's
+        # lin = row * groups_per_row + group uses the same row stride, so both inputs share the packed map.
+        assert not packed or (model_dim // 32) % 16 == 0
         self._rsrc = scale_rsrc
         self._n_scale = model_dim // 32
         self._lane = fx.thread_idx.x % 64
@@ -477,6 +478,47 @@ class AScaleLoader:
         self._row_map_rsrc = row_map_rsrc
         if self._indexed_input:
             assert row_map_rsrc is not None
+        self._pre_srows = None
+
+    def _indexed_rows_list(self):
+        """Tile rows whose srcmap word this thread needs for the indexed + packed gather."""
+        rows = self._sort_block_m
+        nthr = self._total_threads
+        groups_per_row = self._n_scale // 16
+        if const_expr(nthr % rows == 0):
+            return [self._tx % fx.Int32(rows)]
+        return [
+            (fx.Int32(c) + self._tx) % fx.Int32(rows)
+            for c in range_constexpr(0, rows * groups_per_row, nthr)
+        ]
+
+    def _indexed_rounds(self):
+        """(row, group) per gather round and the index of its srcmap word in ``load_indexed_rows``."""
+        rows = self._sort_block_m
+        nthr = self._total_threads
+        groups_per_row = self._n_scale // 16
+        rounds = []
+        src_of = []
+        if const_expr(nthr % rows == 0):
+            row_fixed = self._tx % fx.Int32(rows)
+            for k in range_constexpr(0, groups_per_row, nthr // rows):
+                rounds.append((row_fixed, self._tx // fx.Int32(rows) + fx.Int32(k)))
+                src_of.append(0)
+        else:
+            for i, c in enumerate(range_constexpr(0, rows * groups_per_row, nthr)):
+                slot = fx.Int32(c) + self._tx
+                rounds.append((slot % fx.Int32(rows), slot // fx.Int32(rows)))
+                src_of.append(i)
+        return rounds, src_of
+
+    def load_indexed_rows(self, tile_row_base_i32):
+        """Srcmap words for the indexed + packed ``stage`` gather (direct per-lane loads)."""
+        return [self._row_map_rsrc[tile_row_base_i32 + r] for r in self._indexed_rows_list()]
+
+    def preload(self, tile_row_base_i32):
+        """Issue the indexed + packed gather's srcmap loads early; the next ``stage`` call consumes them."""
+        if const_expr(self._indexed_input and self._packed):
+            self._pre_srows = self.load_indexed_rows(tile_row_base_i32)
 
     def stage(
         self,
@@ -558,6 +600,62 @@ class AScaleLoader:
                     + lin
                     - row * fx.Int32(row_chunks),
                 )
+        elif const_expr(self._indexed_input and self._packed):
+            # Row-major-in-lane gather: thread t handles row t % rows (one direct srcmap load, reused by every
+            # round) and groups g = t // rows + k * (threads // rows). Pass 1 issues every scale load
+            # unconditionally (dead groups re-read the row's last group); pass 2 stores the live ones. Same LDS
+            # bytes as the 16-lane-subgroup gather, without a per-round load -> shuffle -> load -> store chain;
+            # a wave's lanes are consecutive rows, so the byte stores spread over 16 dwords.
+            groups_per_row = row_chunks
+            pre = self._pre_srows
+            self._pre_srows = None
+            rounds, src_of = self._indexed_rounds()
+            if pre is None:
+                srows = self.load_indexed_rows(tile_row_base_i32)
+            else:
+                srows = pre
+            vals = []
+            for i in range_constexpr(len(rounds)):
+                g = rounds[i][1]
+                gc = (g < fx.Int32(groups_per_row)).select(g, fx.Int32(groups_per_row - 1))
+                source_row = srows[src_of[i]] & fx.Int32(0xFFFFFF)
+                vals.append(
+                    buf_copy_load(
+                        self._rsrc,
+                        source_row * fx.Int32(groups_per_row) + gc,
+                        fx.Int32,
+                        unit_elems=4,
+                    )
+                )
+            rocdl.sched_barrier(0)
+            i8_ptr = fx.recast_iter(fx.Int8, lds_ascale.ptr)
+            for i in range_constexpr(len(rounds)):
+                row_i, g_i = rounds[i]
+                v_i = vals[i]
+
+                # Invoked in this same iteration only (late binding cannot bite).
+                @flyc.jit
+                def store_packed(live):
+                    if live:
+                        byte_base = (
+                            (g_i * fx.Int32(2 * self._n_groups) + (row_i >> fx.Int32(5)))  # noqa: B023
+                            * fx.Int32(256)
+                            + (row_i & fx.Int32(15)) * fx.Int32(4)  # noqa: B023
+                            + ((row_i >> fx.Int32(4)) & fx.Int32(1))  # noqa: B023
+                        )
+                        vb = Vec(v_i).bitcast(fx.Int8)  # noqa: B023
+                        for j in range_constexpr(16):
+                            imm = (
+                                (j // 8) * self._n_groups * 256
+                                + (j % 4) * 64
+                                + ((j // 4) % 2) * 2
+                            )
+                            fx.make_view(
+                                fx.add_offset(i8_ptr, byte_base + fx.Int32(imm)),
+                                fx.make_layout(1, 1),
+                            ).store(Vec.from_elements([vb[j]], fx.Int8))
+
+                store_packed(g_i < fx.Int32(groups_per_row))
         elif const_expr(self._indexed_input):
             groups_per_row = self._n_scale // 16
             # indexed_slots scales with sort_block_m and the 16-lane subgroup

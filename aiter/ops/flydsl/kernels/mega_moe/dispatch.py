@@ -68,6 +68,7 @@ class DispatchSlot(IntEnum):
     P2P_TILE_EXPECTED = 50
     FANOUT_PAIR_CONFIG = 51
     BLOCK_HIST = 52
+    PAIR_STATE = 53
 
 
 DISPATCH_TABLE_SIZE = max(DispatchSlot) + 1
@@ -137,6 +138,30 @@ def _wave_reduce_max_i32(value, lane):
 @flyc.jit
 def _increment_i32(buffer, index):
     buffer[index] = buffer[index] + fx.Int32(1)
+
+
+# Owner-group srcmap encoding (topk <= OWNER_GROUP_MAX_TOPK): the srcmap word's top byte carries the route's
+# top-k slot in bits 0..2 and, in bits 3..7, the token's OTHER slots routed to the same destination rank
+# (slot bits above the route's own slot shifted down by one). Stage 2 sums such a group's rows on the owner
+# and sends one row per (token, owner) group; only Stage 2 decodes the top byte (GEMM1 reads the low 24 bits).
+OWNER_GROUP_MAX_TOPK = 6
+# Only groups of at least this many rows are pre-summed; smaller groups keep one FP8 row per route (Stage 2
+# overlaps their stores with its GEMM, while the group-sum send does not overlap anything).
+OWNER_GROUP_MIN_K = 3
+
+
+def _route_slot_byte(idx_buffer, source_token, route_slot, destination, fz_k, fz_epr, fz_total_experts):
+    """Top srcmap byte of one route: ``route_slot | others << 3`` (see OWNER_GROUP_MAX_TOPK)."""
+    if const_expr(fz_k > OWNER_GROUP_MAX_TOPK):
+        return route_slot
+    others = fx.Int32(0)
+    for j in range_constexpr(fz_k):
+        peer = idx_buffer[source_token * fx.Int32(fz_k) + fx.Int32(j)]
+        same = ((peer >= fx.Int32(0)) & (peer < fx.Int32(fz_total_experts))
+                & (peer // fx.Int32(fz_epr) == destination) & (route_slot != fx.Int32(j)))
+        bit = (fx.Int32(j) < route_slot).select(fx.Int32(1 << j), fx.Int32((1 << j) >> 1))
+        others = same.select(others | bit, others)
+    return route_slot | (others << fx.Int32(3))
 
 
 @flyc.jit
@@ -389,9 +414,11 @@ def _publish_tile_range(
     parity,
     *,
     tile_state_stride,
+    release=True,
 ):
     if row_end > row_begin:
-        comm_ops.fence_system_release()
+        if const_expr(release):
+            comm_ops.fence_system_release()
         remote_tile_ready = ptr_buf_tensor(p_tile_ready, fx.Int64)[destination]
         state_byte_offset = fx.Int64(parity) * fx.Int64(tile_state_stride) * 4
         remote_tile_ready = remote_tile_ready + state_byte_offset
@@ -526,7 +553,10 @@ def emit_direct_fixed_slot_payload(
             if lane == fx.Int32(0):
                 weight = weight_buffer[wk]
                 weight_bits = fx.Float32(weight).bitcast(fx.Int32)
-                source_encoding = (rank * fx.Int32(fz_mtpr) + source_token) | (topk_slot << fx.Int32(24))
+                slot_byte = _route_slot_byte(
+                    idx_buffer, source_token, topk_slot, destination, fz_k, fz_epr, fz_total_experts
+                )
+                source_encoding = (rank * fx.Int32(fz_mtpr) + source_token) | (slot_byte << fx.Int32(24))
                 remote_weights = weight_table[destination]
                 remote_srcmap = srcmap_table[destination]
                 ptr_buf_tensor(remote_weights, fx.Int32)[payload_row] = weight_bits
@@ -1600,6 +1630,7 @@ def emit_dispatch_payload(
     p_ready_tile_epoch = dp(DispatchSlot.P2P_READY_TILE_EPOCH)
     p_ready_tile_tail = dp(DispatchSlot.P2P_READY_TILE_TAIL)
     addr_pair_config = dp(DispatchSlot.FANOUT_PAIR_CONFIG)
+    a_pair_state = dp(DispatchSlot.PAIR_STATE)
 
     tid = fx.thread_idx.x
     lane = tid & fx.Int32(63)
@@ -1725,7 +1756,7 @@ def emit_dispatch_payload(
                     scale_table[destination], fx.Int32, unit_elems=4
                 )
 
-        def _row_body(row, wk, token_vals):
+        def _row_body(row, wk, token_vals, owner_flag):
             source_token = wk // fx.Int32(fz_k)
             topk_slot = wk % fx.Int32(fz_k)
             group_member_slots = (wk >> fx.Int32(24)) & fx.Int32(0xFF)
@@ -1739,7 +1770,11 @@ def emit_dispatch_payload(
             def _copy_route_header(route_index, route_row):
                 weight = weight_buffer[route_index]
                 route_slot = route_index % fx.Int32(fz_k)
-                source_encoding = source_key | (route_slot << fx.Int32(24))
+                slot_byte = _route_slot_byte(
+                    idx_buffer, route_index // fx.Int32(fz_k), route_slot, destination,
+                    fz_k, fz_epr, fz_total_experts,
+                )
+                source_encoding = source_key | (slot_byte << fx.Int32(24))
                 weight_bits = fx.Float32(weight).bitcast(fx.Int32)
                 if const_expr(hoist_remote_resources):
                     remote_weight_buffer[route_row] = weight_bits
@@ -1787,6 +1822,10 @@ def emit_dispatch_payload(
             payload_row = destination_row
             if const_expr(indexed_payload):
                 payload_row = source_key
+            if owner_flag != fx.Int32(0):
+                _payload_store(payload_row, source_token, token_vals)
+
+        def _payload_store(payload_row, source_token, token_vals):
             if const_expr(fz_enable_scales):
                 scale_lane = lane
                 if const_expr(fz_scale_n_i32 % 4 == 0):
@@ -1883,24 +1922,77 @@ def emit_dispatch_payload(
                     if unit < fx.Int32(fz_n_i32 // 4):
                         buf_copy_store(destination_buffer, unit, vals[j], fx.Int32, unit_elems=4)
 
-        # Two rows per step: both route ids are read back to back and both
-        # rows' loads are in flight before either is stored, instead of one
-        # dependent id read plus ~4 load round trips per row.
-        for row in range(row_begin + row0, row_end, row_stride * 2):
-            row_b = row + row_stride
-            has_b = row_b < row_end
-            wk_a_lane = fx.Int32(0)
-            wk_b_lane = fx.Int32(0)
-            if lane == fx.Int32(0):
-                wk_a_lane = pair_order[source_base + row]
-                wk_b_lane = pair_order[source_base + has_b.select(row_b, row)]
-            wk_a = fx.Int32(fx.rocdl.readfirstlane(T.i32, wk_a_lane))
-            wk_b = fx.Int32(fx.rocdl.readfirstlane(T.i32, wk_b_lane))
-            vals_a = _load_token(wk_a)
-            vals_b = _load_token(wk_b)
-            _row_body(row, wk_a, vals_a)
-            if has_b:
-                _row_body(row_b, wk_b, vals_b)
+        # One payload per (source token, destination): every route of a token
+        # to one destination lands on the same indexed payload row
+        # (source_key) with identical bytes, so only the first route to claim
+        # the pair writes it.  pair_state holds 2*epoch (claimed this launch)
+        # or 2*epoch+1 (claimed payload landed).  Claims are batched: lane j
+        # claims the wave's j-th row of the batch with one agent atomic max.
+        # A claimer reaches its done stamp without waiting on anything, and a
+        # non-claimer only waits on pairs claimed before it, so no wait cycle
+        # can form; non-claimers wait for the done stamp before the chunk is
+        # published, so tile_ready keeps meaning "payload landed".
+        claim_stamp = payload_epoch * fx.Int32(2)
+        done_stamp = claim_stamp + fx.Int32(1)
+        wave_first = row_begin + row0
+        wave_rows = (row_end - wave_first + row_stride - fx.Int32(1)) // row_stride
+        wave_rows = (wave_rows > fx.Int32(0)).select(wave_rows, fx.Int32(0))
+        state_base = a_pair_state + fx.Int64(destination * fx.Int32(fz_mtpr)) * 4
+        claim_batches = ((payload_chunk_rows + num_waves - 1) // num_waves + 63) // 64
+        batch_claims = []
+        for batch in range_constexpr(claim_batches):
+            batch_start = fx.Int32(batch * 64)
+            lane_index = batch_start + lane
+            lane_active = lane_index < wave_rows
+            lane_row = wave_first + lane_index * row_stride
+            wk_lane = pair_order[source_base + lane_active.select(lane_row, row_begin)]
+            token_lane = group_task.select(
+                wk_lane & fx.Int32(0xFFFFFF), wk_lane // fx.Int32(fz_k)
+            )
+            state_addr = state_base + fx.Int64(token_lane) * 4
+            previous = fx.Int32(0x7FFFFFFF)
+            if lane_active:
+                previous = fx.Int32(fx.atomic_max(
+                    comm_ops._to_ptr_global(state_addr), claim_stamp,
+                    syncscope=fx.rocdl.SyncScope.Agent,
+                ))
+            owned_lane = (previous < claim_stamp).select(fx.Int32(1), fx.Int32(0))
+            batch_claims.append((state_addr, previous, owned_lane))
+            batch_rows = wave_rows - batch_start
+            batch_rows = (batch_rows < fx.Int32(64)).select(batch_rows, fx.Int32(64))
+            # Two rows per step: both rows' loads are in flight before either
+            # is stored.
+            for pair_index in range(fx.Int32(0), batch_rows, fx.Int32(2)):
+                index_b = pair_index + fx.Int32(1)
+                has_b = index_b < batch_rows
+                safe_b = has_b.select(index_b, pair_index)
+                row = wave_first + (batch_start + pair_index) * row_stride
+                row_b = row + row_stride
+                wk_a = fx.Int32(fx.rocdl.readlane(T.i32, wk_lane, pair_index))
+                wk_b = fx.Int32(fx.rocdl.readlane(T.i32, wk_lane, safe_b))
+                own_a = fx.Int32(fx.rocdl.readlane(T.i32, owned_lane, pair_index))
+                own_b = fx.Int32(fx.rocdl.readlane(T.i32, owned_lane, safe_b))
+                vals_a = _load_token(wk_a)
+                vals_b = _load_token(wk_b)
+                _row_body(row, wk_a, vals_a, own_a)
+                if has_b:
+                    _row_body(row_b, wk_b, vals_b, own_b)
+
+        if chunk_active:
+            # Claimed payload rows of the whole workgroup are complete; one
+            # system release (writes back this XCD's L2) makes them visible
+            # before any done stamp, then non-claimers wait for theirs.
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            fx.barrier()
+            if tid == fx.Int32(0):
+                comm_ops.fence_system_release()
+            fx.barrier()
+            for state_addr, previous, owned_lane in batch_claims:
+                if owned_lane != fx.Int32(0):
+                    comm_ops.store_i32_global_system_monotonic(state_addr, done_stamp)
+            for state_addr, previous, owned_lane in batch_claims:
+                if previous == claim_stamp:
+                    comm_ops.spin_until_ge_i32_agent(state_addr, done_stamp)
 
         if chunk_active:
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
@@ -1929,6 +2021,8 @@ def emit_dispatch_payload(
                                     payload_epoch,
                                     parity,
                                     tile_state_stride=tile_state_stride,
+                                    # All payload rows were released before the done stamps.
+                                    release=False,
                                 )
                     elif pair_enabled:
                         for member in (pair_a, pair_b):
@@ -1948,6 +2042,8 @@ def emit_dispatch_payload(
                                 payload_epoch,
                                 parity,
                                 tile_state_stride=tile_state_stride,
+                                # All payload rows were released before the done stamps.
+                                release=False,
                             )
                 else:
                     _publish_tile_range(
@@ -1964,6 +2060,8 @@ def emit_dispatch_payload(
                         payload_epoch,
                         parity,
                         tile_state_stride=tile_state_stride,
+                        # All payload rows were released before the done stamps.
+                        release=False,
                     )
                 _finish_task(chunk_done, segment, num_chunks)
             fx.barrier()
