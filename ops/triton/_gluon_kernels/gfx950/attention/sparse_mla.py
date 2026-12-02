@@ -2594,6 +2594,21 @@ def _inv_rope(x, cs_row, ROPE_DIM: gl.constexpr):
 
 
 @gluon.jit
+def _inv_rope_smem(x, cs_smem):
+    """_inv_rope with the row's cos | sin already expanded to D // 2 pairs each
+    (NoPE pairs 1 and 0) in cs_smem [D]: a broadcast LDS read instead of a
+    global load at the end of the token."""
+    M: gl.constexpr = x.shape[0]
+    D: gl.constexpr = x.shape[1]
+    even, odd = gl.split(gl.reshape(x, [M, D // 2, 2]))
+    k_l: gl.constexpr = gl.SliceLayout(0, even.type.layout)
+    cos = cs_smem.slice(0, D // 2).load(k_l).to(gl.float32)[None, :]
+    sin = cs_smem.slice(D // 2, D // 2).load(k_l).to(gl.float32)[None, :]
+    rot = gl.join(gl.fma(even, cos, odd * sin), gl.fma(odd, cos, -(even * sin)))
+    return gl.reshape(rot, [M, D])
+
+
+@gluon.jit
 def _epilogue_store_pre(
     x,
     out_ptr,
@@ -2609,14 +2624,23 @@ def _epilogue_store_pre(
     OUT_MXFP8: gl.constexpr,
     ROPE_DIM: gl.constexpr,
     STORE_CACHE: gl.constexpr = "",
+    cs_vals=None,
+    cs_smem=None,
 ):
     """_epilogue_store for the persistent walk: the row's cos | sin pointer
-    comes in resolved (its position was loaded tokens ahead)."""
+    comes in resolved (its position was loaded tokens ahead). With cs_smem,
+    cos | sin arrive as cs_vals (loaded at the token's start, one per lane) and
+    go through cs_smem; the move into work_l's barrier orders the read."""
     M: gl.constexpr = x.shape[0]
     D: gl.constexpr = x.shape[1]
+    if INV_ROPE and cs_smem is not None:
+        cs_smem.store(cs_vals)
     x = gl.convert_layout(x.to(gl.bfloat16), work_l).to(gl.float32)
     if INV_ROPE:
-        x = _inv_rope(x, cs_row, ROPE_DIM)
+        if cs_smem is not None:
+            x = _inv_rope_smem(x, cs_smem)
+        else:
+            x = _inv_rope(x, cs_row, ROPE_DIM)
     if OUT_MXFP8:
         x = _mxfp8(
             x, scale_ptr + row.to(gl.int64) * scale_stride0, 0, num_heads, STORE_CACHE
@@ -3052,6 +3076,10 @@ def _sparse_mla(
         P_EPI_L: gl.constexpr = gl.BlockedLayout(
             [1, 32], [16, 4], [NUM_WARPS // cfg.N_WARPS, cfg.N_WARPS], [1, 0]
         )
+        P_CS_L: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+        P_CS_SL: gl.constexpr = gl.SwizzledSharedLayout(
+            vec=1, per_phase=1, max_phase=1, order=[0]
+        )
         # Token walk. Workgroups are dispatched round-robin over the XCDs by
         # linear id, so XCD x holds programs x, x + 8, ... When the grid is a
         # multiple of the XCD count (and is the stride), XCD x instead owns the
@@ -3171,6 +3199,22 @@ def _sparse_mla(
             if INV_ROPE:
                 t_pos = n_pos
                 n_pos = nn_pos
+                # This token's cos | sin, expanded to HEAD_SIZE // 2 pairs each
+                # (NoPE: cos 1, sin 0), one value per lane: issued now, its
+                # latency is hidden behind the whole token.
+                t_cs_j = gl.arange(0, HEAD_SIZE, layout=P_CS_L)
+                t_cs_k = t_cs_j % (HEAD_SIZE // 2) - (HEAD_SIZE - ROPE_DIM) // 2
+                t_cs_cos = t_cs_j < HEAD_SIZE // 2
+                t_cs_vals = gl.amd.cdna4.buffer_load(
+                    ptr=cos_sin_ptr + t_pos.to(gl.int64) * cs_stride,
+                    offsets=gl.where(t_cs_cos, t_cs_k, t_cs_k + ROPE_DIM // 2),
+                    mask=t_cs_k >= 0,
+                    other=0.0,
+                )
+                t_cs_vals = gl.where(t_cs_cos & (t_cs_k < 0), 1.0, t_cs_vals)
+                t_cs_smem = gl.allocate_shared_memory(
+                    t_cs_vals.dtype, [HEAD_SIZE], P_CS_SL
+                )
             t_q_dot = gl.allocate_shared_memory(
                 gl.bfloat16, [BLOCK_M, HEAD_SIZE], cfg.q_shared
             )
@@ -3345,6 +3389,8 @@ def _sparse_mla(
                 OUT_MXFP8,
                 ROPE_DIM,
                 P_STREAM,
+                t_cs_vals if INV_ROPE else None,
+                t_cs_smem if INV_ROPE else None,
             )
         return
 
