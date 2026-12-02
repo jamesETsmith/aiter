@@ -1148,6 +1148,26 @@ def _tune_v41_flash_ep8(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoECo
     )
 
 
+def _tune_v41_flash_ep4(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoEConfig:
+    """DeepSeek-V4.1-Flash at EP4 (96 experts per rank), FP8 staged route of the
+    prefill buckets (>= 4096 tokens a rank): the plain deep pipeline over the
+    default aligned-pair schedule (as EP8), with a 512-wide Stage2 N tile on
+    256 persistent CUs."""
+    if ctx.apply_fp4 or ctx.world_size != 4 or ctx.fixed_slot or ctx.bucket < 4096:
+        return config
+    return _replace_config(
+        config,
+        stage2={
+            "b2stage": True,
+            "deep_a_pipeline": True,
+            "aligned_pair": False,
+            "pair_cu": 0,
+            "persist_cu": 256,
+            "block_n": 512,
+        },
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class NetworkProfile:
     """One tunable network, identified by (experts_per_rank, model_dim, inter_dim).
@@ -1200,6 +1220,7 @@ _NETWORKS = (
         _tune_v41_flash_ep2,
         fp4_prelude=True,
     ),
+    NetworkProfile("v41_flash_ep4", 96, 5120, 2304, _tune_v41_flash_ep4),
     NetworkProfile("v41_flash_ep8", 48, 5120, 2304, _tune_v41_flash_ep8),
 )
 

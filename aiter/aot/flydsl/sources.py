@@ -483,6 +483,7 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/layout_utils.py",
             "kernels/mxfp4_gemm_common.py",
+            "kernels/mega_moe/dispatch.py",
             "kernels/mega_moe/gemm2.py",
             "kernels/mega_moe/gemm_util.py",
         ),
