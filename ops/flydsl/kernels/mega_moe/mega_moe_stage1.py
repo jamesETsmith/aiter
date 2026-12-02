@@ -215,6 +215,8 @@ def compile_mega_moe_stage1(
     # ahead into a 3-buffer ring, issued after the step's B loads so the back-edge B wait leaves it in flight.
     # Measured (ms, 2 interleaved rounds t4224/t16896/t32768): 222 1.670-1.678/5.177-5.184/9.602-9.608,
     # 322 1.653-1.662/5.147-5.150/9.522-9.559, 333 1.661-1.663/5.143-5.192/9.544-9.553.
+    # Re-timed with the ksub-major GEMM1 pipe on every runner: 322 1.626-1.628/5.059-5.070/9.467-9.478,
+    # 333 1.632-1.633/5.125-5.130/9.485-9.493.
     A_RING_MAIN, A_RING_SHORT, A_RING_FOLD = 3, 2, 2
     if not (compact_dispatch and async_a_copy and pipe_weights):
         A_RING_MAIN = A_RING_SHORT = A_RING_FOLD = 2

@@ -718,6 +718,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     lds_weight_off = lds_packed_off + BM * 4
     lds_peer_off = lds_weight_off + BM * 4
     lds_bytes = lds_peer_off + npes * 8
+    # Successor-unit metadata prefetched during a unit's K-loop (persistent skewed walk): tag (the successor's
+    # m-block), its trb word, its eid word and its first srcmap row (pad-block skip test).
+    meta_pf = bool(persist and skew_cu > 0)
+    lds_mpf_off = lds_bytes
+    if meta_pf:
+        lds_bytes += 16
     if lds_bytes > 160 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
@@ -801,6 +807,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + (f"_grp1mk{group_min_k}" if group else "")
         + ("_gsf1pk1" if fused_gs else "")
         + ("_rmw1" if fused_gs and _G2_ROUND_MAJOR_WALK else "")
+        + ("_mpf1" if meta_pf else "")
     )
 
     if _row_nbytes != (N_OUT + N_OUT // 32 if p2p_quant_type == "fp8_blockwise_1x32" else N_OUT * 2):
@@ -1158,7 +1165,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, slot, m_row0, wave, lane,
                     is_f8, KH_TILE_A, k_bytes, BM=BM)
 
-        def run_unit(unit_bx, m_block_idx, trb_v, eid_raw):
+        def mpf_addr(i):
+            return lds_base_i32 + fx.Int32(lds_mpf_off + 4 * i)
+
+        def run_unit(unit_bx, m_block_idx, trb_v, eid_raw, next_pf=None):
             # Map each Stage2 BM sub-tile to its Stage1 SBM metadata row. trb_v / eid_raw were loaded at the
             # unit head together, ahead of this unit's A prologue DMA (so their wait leaves the DMA in flight).
             m_row = m_block_idx * fx.Int32(BM)
@@ -1170,6 +1180,15 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             sorted_pos = (tx_i32 < fx.Int32(BM)).select(srcmap_row_base + tx_i32, srcmap_row_base)
             stid_v = stids_buf[sorted_pos]
             sweight_v = sweights_buf[sorted_pos]
+            if const_expr(next_pf is not None):
+                # The successor unit's metadata rides behind this unit's route loads: the K-loop's waits retire
+                # it, and it reaches LDS after the GEMM, so the successor's head reads LDS instead of waiting on
+                # a dependent global round trip.
+                n_tag, n_mb = next_pf
+                n_row = n_mb * fx.Int32(BM)
+                n_trb = trb_buf[n_row // fx.Int32(SBM)]
+                n_eid = eids_buf[n_row // fx.Int32(SBM)]
+                n_fs = stids_buf[n_row]
             rocdl.sched_barrier(0)
             e_unit = rocdl.readfirstlane(T.i32, eid_raw)
             n_block_unit = unit_bx - m_block_idx * num_n_blocks
@@ -1191,6 +1210,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             if tx_i32 < fx.Int32(BM):
                 fx.ptr_store(stid_v, meta.packed + tx_i32)
                 fx.ptr_store(sweight_v, meta.weight + tx_i32)
+            if const_expr(next_pf is not None):
+                if tx_i32 == fx.Int32(0):
+                    fx.ptr_store(n_trb, lds_typed_ptr(mpf_addr(1), T.i32, align=4))
+                    fx.ptr_store(n_eid, lds_typed_ptr(mpf_addr(2), T.i32, align=4))
+                    fx.ptr_store(n_fs, lds_typed_ptr(mpf_addr(3), T.i32, align=4))
+                    fx.ptr_store(n_tag, lds_typed_ptr(mpf_addr(0), T.i32, align=4))
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
@@ -1205,12 +1230,24 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 group_arrive(gkey, park=True)
             # fmt: on
 
-        def run_unskipped_unit(unit_bx, m_block_idx, bal=None):
+        def run_unskipped_unit(unit_bx, m_block_idx, bal=None, next_pf=None):
             skip = fx.Int32(0)
             m_row = m_block_idx * fx.Int32(BM)
-            # Both metadata words of this unit, back to back (one round trip).
-            trb_v = trb_buf[m_row // fx.Int32(SBM)]
-            eid_raw = eids_buf[m_row // fx.Int32(SBM)]
+            fs_v = None
+            if const_expr(next_pf is not None):
+                # Metadata the predecessor unit prefetched for this m-block (tag match), else a global round trip.
+                pf_tag = fx.Int32(lds_vec_load(mpf_addr(0), fx.Int32(0), T.i32, T.i32))
+                trb_v = fx.Int32(lds_vec_load(mpf_addr(1), fx.Int32(0), T.i32, T.i32))
+                eid_raw = fx.Int32(lds_vec_load(mpf_addr(2), fx.Int32(0), T.i32, T.i32))
+                fs_v = fx.Int32(lds_vec_load(mpf_addr(3), fx.Int32(0), T.i32, T.i32))
+                if pf_tag != m_block_idx:
+                    trb_v = trb_buf[m_row // fx.Int32(SBM)]
+                    eid_raw = eids_buf[m_row // fx.Int32(SBM)]
+                    fs_v = stids_buf[m_row]
+            else:
+                # Both metadata words of this unit, back to back (one round trip).
+                trb_v = trb_buf[m_row // fx.Int32(SBM)]
+                eid_raw = eids_buf[m_row // fx.Int32(SBM)]
             rocdl.sched_barrier(0)
             if const_expr(runtime_pair_skip):
                 expert = eid_raw
@@ -1234,7 +1271,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 if row_in_sb != fx.Int32(0):
                     # Compact plans place tile t at srcmap rows t * SBM (tile_row_base[t] == t * SBM), so the block's
                     # first srcmap row is m_row itself and its load does not wait on trb_v.
-                    first_src = stids_buf[m_row]
+                    first_src = stids_buf[m_row] if const_expr(fs_v is None) else fs_v
                     skip = (first_src == fx.Int32(npes * max_tok)).select(fx.Int32(1), skip)
             if skip == fx.Int32(0):
                 pk = compact_keys(pending_keys(bal), bal) if const_expr(fused_gs) else None
@@ -1245,7 +1282,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     # The previous unit's completed chunks, behind this unit's A prologue DMA.
                     serve_compacted(pk, bal)
                     rocdl.sched_barrier(0)
-                run_unit(unit_bx, m_block_idx, trb_v, eid_raw)
+                run_unit(unit_bx, m_block_idx, trb_v, eid_raw, next_pf)
 
         cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
         total_m_blocks = (cumsum0 + fx.Int32(BM - 1)) // fx.Int32(BM)
@@ -1342,20 +1379,20 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 # Large M (band walk): the waves of a WG serve all NW waves' parked chunks in balanced passes
                 # (an unbalanced wave's serve round trips delay the K-loop's first barrier for every wave).
                 bal_serve = band_on
-            for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
-                strided_m = m_slot + fx.Int32(_it) * active_cu
-                c_idx = fx.Int32(_it) + rot
+            def walk(it):
+                strided_m = m_slot + it * active_cu
+                c_idx = it + rot
                 c_idx = (c_idx >= c_iters_safe).select(c_idx - c_iters_safe, c_idx)
                 contiguous_m = m_tile0 + c_idx
                 m_block = skewed.select(strided_m, contiguous_m)
                 if const_expr(band_walk):
-                    b_j = b_base + fx.Int32(_it) * b_kg
+                    b_j = b_base + it * b_kg
                     b_jr = b_j + b_rot
                     b_m = (b_jr >= total_m_blocks).select(b_jr - total_m_blocks, b_jr)
                     m_block = band_on.select((b_j < total_m_blocks).select(b_m, total_m_blocks), m_block)
                 n_block_u = n_block
                 if const_expr(xcd_sched):
-                    u = local + fx.Int32(_it) * fx.Int32(xcd_workers)
+                    u = local + it * fx.Int32(xcd_workers)
                     grp = u // group_units
                     r = u - grp * group_units
                     m0 = m_lo + grp * fx.Int32(xcd_gm)
@@ -1366,11 +1403,23 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     x_m = m0 + (r - x_n * ge)
                     m_block = use_xcd.select(x_m, m_block)
                     n_block_u = use_xcd.select(x_n, n_block)
+                return m_block, n_block_u
+
+            if const_expr(meta_pf):
+                if tx_i32 == fx.Int32(0):
+                    fx.ptr_store(fx.Int32(-1), lds_typed_ptr(mpf_addr(0), T.i32, align=4))
+            for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
+                m_block, n_block_u = walk(fx.Int32(_it))
+                next_pf = None
+                if const_expr(meta_pf):
+                    nx_m, _nx_n = walk(fx.Int32(_it) + fx.Int32(1))
+                    nx_ok = ((fx.Int32(_it) + fx.Int32(1)) < n_iters) & (nx_m < total_m_blocks)
+                    next_pf = (nx_ok.select(nx_m, fx.Int32(-1)), nx_ok.select(nx_m, fx.Int32(0)))
                 if active:
                     unit_bx = m_block * num_n_blocks + n_block_u
                     fx.barrier()
                     if m_block < total_m_blocks:
-                        run_unskipped_unit(unit_bx, m_block, bal_serve)
+                        run_unskipped_unit(unit_bx, m_block, bal_serve, next_pf)
         else:
             m_slot = bx_i32 // num_n_blocks
             n_block = bx_i32 - m_slot * num_n_blocks

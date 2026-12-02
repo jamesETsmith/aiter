@@ -618,6 +618,13 @@ class AScaleLoader:
                         unit_elems=4,
                     )
                     staged.append((valid, row * fx.Int32(groups_per_row) + group_c, v))
+                if const_expr(indexed_slots % self._total_threads == 0):
+                    # Every slot is in range, and a padded group (>= groups_per_row) was remapped to
+                    # group 0 of its own row: same load, same lin, same bytes. Its duplicate write is
+                    # harmless, so the stores need no exec mask (no masked branches, no serial reloads).
+                    for valid, lin, v in staged:
+                        self._store_group(lds_ascale, lin, v)
+                    return
                 for valid, lin, v in staged:
 
                     @flyc.jit
@@ -840,6 +847,40 @@ class MfmaScaleGU:
         while nb < nn:
             b_next[nb] = load_next(nb)
             nb += 1
+        return acc, b_next
+
+    def call_pipe_ks(self, a_load, b_prev, acc, sa, sb, load_half, fence_mask=0):
+        """Ksub-major pipe: each K-half's next-step B packs are issued right after that half's last MFMA use, so
+        the loop-carried B registers need no copy and the head wait leaves the later half in flight."""
+        nn = self._num_acc_n
+        b_next = [[None] * _PACK for _ in range(nn)]
+        # A operands one (mi, ksub) ahead: the next ds_read pair overlaps the current group's MFMAs.
+        order = [(ks, m) for ks in range(_PACK) for m in range(self._m_repeat)]
+        a_ops = {order[0]: a_load(order[0][1], order[0][0])}
+        pos = 0
+        for ksub in range_constexpr(_PACK):
+            for mi in range_constexpr(self._m_repeat):
+                if const_expr(pos + 1 < len(order)):
+                    nk, nm = order[pos + 1]
+                    a_ops[(nk, nm)] = a_load(nm, nk)
+                a_op = a_ops.pop((ksub, mi))
+                pos += 1
+                for ni in range_constexpr(nn):
+                    aidx = self.idx(mi, ni)
+                    acc[aidx] = self._mfma(
+                        a_op,
+                        b_prev[ni][ksub],
+                        acc[aidx],
+                        sa[mi // _PACK],
+                        sb[ni // _PACK],
+                        ksub,
+                        mi % _PACK,
+                        ni % _PACK,
+                    )
+            rocdl.sched_barrier(fence_mask)
+            for ni in range_constexpr(nn):
+                b_next[ni][ksub] = load_half(ni, ksub)
+            rocdl.sched_barrier(fence_mask)
         return acc, b_next
 
     def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb):

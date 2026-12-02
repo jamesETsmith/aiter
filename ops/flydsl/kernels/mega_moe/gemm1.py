@@ -114,6 +114,14 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 a_scale_lds,
                 fx.Int32(0),
             )
+        # Ksub-major pipe: each K-half's next-step B packs go out right after that half's last MFMA, so the
+        # loop-carried B needs no head copy and the head waits only on the ks0 half (issued mid previous step).
+        # Measured (ms, pooled interleaved t4224/t16896/t32768): HEAD 1.646/5.132/9.522, main runner only
+        # 1.652/5.105/9.491, all runners 1.630/5.098/9.483; fence mask 0 ~= 0x106; without the one-ahead A read
+        # 1.647/5.124/9.554; a mid-step LDS barrier instead of the closing one 1.636/5.117/9.500 (dropped).
+        ks_pipe = bool(mfma_amajor and async_a_copy)
+        KS_FENCE_MASK = 0x106  # DS-read / VALU / SALU may cross the refill fences; MFMA and VMEM may not.
+
         def _kstep(sp_i, state):
             sp = fx.Int32(sp_i)
             acc = [Vec(a) for a in state[:N_ACC]]
@@ -171,6 +179,9 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                     a_scale_lds,
                     spn,
                 )
+                if const_expr(ks_pipe):
+                    # Pin the B-scale loads as the step's oldest VMEM ops, ahead of the per-half B refills.
+                    rocdl.sched_barrier(0)
             else:
                 a_regs = a_gather.load_regs(
                     spn * fx.Int32(A_K_STEP_BYTES)
@@ -179,19 +190,25 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             def load_next(ni, _kn=spn):
                 return b_loader.load_ni(b_row, ni, _kn)
 
-            call_pipe = (
-                mfma.call_pipe_am
-                if mfma_amajor
-                else mfma.call_pipe
-            )
-            acc, b_next = call_pipe(
-                a_load,
-                b_prev,
-                acc,
-                sa,
-                sb,
-                load_next,
-            )
+            if const_expr(ks_pipe):
+                def load_half(ni, ks, _kn=spn):
+                    return b_loader._load_pack(b_row, ni, _kn, ks)
+
+                acc, b_next = mfma.call_pipe_ks(a_load, b_prev, acc, sa, sb, load_half, KS_FENCE_MASK)
+            else:
+                call_pipe = (
+                    mfma.call_pipe_am
+                    if mfma_amajor
+                    else mfma.call_pipe
+                )
+                acc, b_next = call_pipe(
+                    a_load,
+                    b_prev,
+                    acc,
+                    sa,
+                    sb,
+                    load_next,
+                )
             if const_expr(a_ring == 3):
                 # K-step sp+2 into the buffer read at sp-1 (every wave passed that step's closing barrier), issued
                 # as the step's newest VMEM op so B(sp+1)'s wait leaves it in flight; the last loop step re-copies
