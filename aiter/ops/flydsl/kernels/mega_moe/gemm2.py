@@ -29,6 +29,24 @@ from ..mxfp4_gemm_common import (
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
 from .gemm_util import wait_lds_barrier
 
+# Pingpong deferred_issue points, as weights of a pair's rows: (even step after its A LDS reads, even step after its
+# MFMA cluster, odd step after its A copies, odd step after its MFMA cluster).
+# Measured (MegaMoE stage 2, EP4): (1, 0, 1, 0) vs (1, 1, 1, 1) -1.1% at t16896 / -0.5% at t32768; (1, 0, 0, 0),
+# (2, 0, 1, 1), (2, 0, 0, 1), (2, 0, 1, 0), (1, 1, 0, 0) land in between.
+_DEFERRED_POINTS = (1, 0, 1, 0)
+
+
+def _deferred_point_rows(rows_per_pair):
+    """Rows each _DEFERRED_POINTS point issues (proportional to its weight, remainder to the first points)."""
+    tot = sum(_DEFERRED_POINTS)
+    counts = [rows_per_pair * w // tot for w in _DEFERRED_POINTS]
+    i = 0
+    while sum(counts) < rows_per_pair:
+        if _DEFERRED_POINTS[i % 4]:
+            counts[i % 4] += 1
+        i += 1
+    return counts
+
 
 def scale_view(
     arg_scale, base_dw, K_TILES_TOTAL, k0_stride_dw=64, num_records_bytes=None
@@ -158,7 +176,8 @@ def issue_a_load_lds_dt(
             fx.Int32(slot * ((BM if slot_rows is None else slot_rows) * KH_TILE_A))
             + lds_row * KH_TILE_A
         )
-        v_e = (voffset + kt * KH_TILE_A) // 4  # per-lane i32-elem index
+        # voffset is non-negative and 4-aligned: an unsigned shift (hoisted) instead of a signed floor-divide.
+        v_e = fx.Int32(voffset).shrui(fx.Int32(2)) + kt * (KH_TILE_A // 4)  # per-lane i32-elem index
         fx.copy(
             atom, src[v_e, None], lds_dma_dst(base_i32, off, elem_ty=T.i32, align=16)
         )
@@ -247,6 +266,13 @@ def gemm2_compute_v2(
     a_scale_lds=False,
     fold_rows=0,
     fold=None,
+    deferred_issue=None,
+    deferred_rows_per_pair=0,
+    deferred_vm_per_row=0,
+    deferred_read=None,
+    deferred_store=None,
+    deferred_dummy=None,
+    static_k_tiles=None,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile.
 
@@ -483,9 +509,31 @@ def gemm2_compute_v2(
     frag_tmpl = fx.make_rmem_tensor(4, Int32)
     # B-scale word template shares the A-scale layout (sc_frag_tmpl).
 
+    if const_expr(not has_pad):
+        # Unmasked B loads: the per-lane part of the dword offset is lane*4 (lane_div_16*64 + lane_mod_16*4),
+        # everything else is wave-uniform and rides in soffset (no per-load VALU address math).
+        bq_rsrc = fx.rocdl.get_buffer_rsrc(fx.get_iter(bq_buffer))
+        bq_lane_dw = lane * fx.Int32(4)
+
     def issue_b_load_into(bqf, bsf, kt_rt):
         # Issue B-weight + B-scale vmem loads for K-tile kt_rt into the given (per-stage) fragments.
-        for j in range_constexpr(numAccN):
+        if const_expr(not has_pad):
+            from aiter.ops.flydsl.kernels import buffer_ops
+
+            kt_dw = kt_rt * fx.Int32(kHalves * 256)
+            for j in range_constexpr(numAccN):
+                for half in range_constexpr(kHalves):
+                    soff_bytes = (bq_base_dw[j] + kt_dw + fx.Int32(half * 256)) * fx.Int32(4)
+                    loaded_bq = buffer_ops.buffer_load(
+                        bq_rsrc,
+                        bq_lane_dw,
+                        vec_width=4,
+                        dtype=fx.Int32,
+                        cache_modifier=2 if use_nt else 0,
+                        soffset_bytes=soff_bytes,
+                    )
+                    bqf[j][half].store(Vec(loaded_bq))
+        for j in range_constexpr(numAccN if const_expr(has_pad) else 0):
             for half in range_constexpr(kHalves):
                 bq_off_dw = (
                     bq_base_dw[j]
@@ -618,6 +666,18 @@ def gemm2_compute_v2(
         return n
 
     one_stage = BM == 64 and BN // NW == 64 and not g2_b2stage
+    pingpong = (
+        g2_b2stage
+        and g2_deep_a_pipeline
+        and g2_bhoist
+        and g2_ascale_pf
+        and kFenceEvery == 2
+        and aStages == 4
+        and not has_pad
+        and not fold_rows
+    )
+    # deferred_issue(row): called deferred_rows_per_pair times in every pingpong pair's even step.
+    assert deferred_issue is None or (pingpong and deferred_rows_per_pair > 0)
     assert one_stage or not (a_dma_uniform or a_scale_lds or fold_rows)
     assert not fold_rows or (fold_rows == 16 and a_scale_lds)
     # The A-scale wait below assumes this K-step's B loads were issued before the barrier.
@@ -682,6 +742,190 @@ def gemm2_compute_v2(
         if const_expr(a_dma_uniform):
             # The epilogue reuses the LDS the two trailing copies write.
             wait_lds_barrier(0)
+    elif const_expr(pingpong):
+        # 2-stage B, unrolled by two K-steps: B alternates between two register sets (the set a step
+        # prefetches into is dead by then), so the back-edge carries no copies and no vmcnt(0) drain.
+        # Waits are explicit: the even step's vmcnt(nB) (only its own B prefetch left in flight) plus the
+        # barrier publish every wave's A copies for this step and the next (both issued by the previous odd
+        # step); the odd step has no barrier and no copy in flight ahead of its LDS reads.
+        nB = numAccN * kHalves + nPairs + kScaleSubBlocks
+        # Vmem ops the odd step's deferred rows issue last (left in flight by the next even step's wait).
+        n_odd_vm = 0
+        if const_expr(deferred_issue is not None):
+            pt_rows = _deferred_point_rows(deferred_rows_per_pair)
+            pt_row0 = [sum(pt_rows[:i]) for i in range(4)]
+            n_odd_vm = (pt_rows[2] + pt_rows[3]) * deferred_vm_per_row
+        last_kt = K_TILES_RT - fx.Int32(1)
+
+        def new_b_set():
+            bqf = [
+                [fx.make_fragment_like(frag_tmpl) for _ in range_constexpr(kHalves)]
+                for _ in range_constexpr(numAccN)
+            ]
+            bsf = [fx.make_fragment_like(sc_frag_tmpl) for _ in range_constexpr(nPairs)]
+            saf = [fx.make_fragment_like(sc_frag_tmpl) for _ in range_constexpr(kScaleSubBlocks)]
+            return bqf, bsf, saf
+
+        def issue_set(bset, kt_rt):
+            issue_b_load_into(bset[0], bset[1], kt_rt)
+            sa = load_a_scale_tile(kt_rt)
+            for sub in range_constexpr(kScaleSubBlocks):
+                bset[2][sub].store(fx.full(1, sa[sub], Int32))
+
+        def set_vals(bset):
+            out = []
+            for j in range_constexpr(numAccN):
+                for half in range_constexpr(kHalves):
+                    out.append(bset[0][j][half].load())
+            for mw in range_constexpr(nPairs):
+                out.append(bset[1][mw].load())
+            for sub in range_constexpr(kScaleSubBlocks):
+                out.append(bset[2][sub].load())
+            return out
+
+        def set_store(bset, state, n):
+            for j in range_constexpr(numAccN):
+                for half in range_constexpr(kHalves):
+                    bset[0][j][half].store(state[n])
+                    n += 1
+            for mw in range_constexpr(nPairs):
+                bset[1][mw].store(state[n])
+                n += 1
+            for sub in range_constexpr(kScaleSubBlocks):
+                bset[2][sub].store(state[n])
+                n += 1
+            return n
+
+        def k_step(kt_rt, cur, pf, wait_vm, a_dma, hook=None, hook_post=None, hook_pre=None):
+            if const_expr(pf is not None):
+                issue_set(pf, kt_rt + fx.Int32(1))
+            rocdl.sched_barrier(0)
+            if const_expr(wait_vm is not None):
+                fx.rocdl.s_waitcnt(vmcnt=wait_vm)
+                gpu.barrier()
+            if const_expr(hook_pre is not None):
+                # The deferred rows' stash LDS reads go ahead of the A LDS reads (LDS returns in order, so the
+                # stores' wait no longer drains every A read) and, in the odd step, ahead of the A copies:
+                # after them, LLVM cannot prove the reads miss the DMA destination and drains every vmem op.
+                hook_pre()
+                rocdl.sched_barrier(0)
+            issue_a_ds_read(kt_rt & fx.Int32(aStages - 1))
+            if const_expr(a_dma):
+                # Odd step: copy A(kt+1) and A(kt+2) (both slots were last read before the pair's barrier), so
+                # the odd step's LDS reads never wait on a copy. Uniform: at K odd the last copy re-reads tile
+                # K-1 into a dead slot.
+                for d in range_constexpr(1, 1 + kStages):
+                    nxt_a = kt_rt + fx.Int32(d)
+                    issue_a_load_lds(
+                        nxt_a & fx.Int32(aStages - 1),
+                        fx.Boolean(nxt_a < K_TILES_RT).select(nxt_a, last_kt),
+                    )
+            if const_expr(hook is not None):
+                # Deferred work of the previous unit (its scatter stores). Even step: after the vmcnt wait, so
+                # the stores stay in flight through this step and the odd one. Odd step: after the A copies,
+                # the youngest vmem ops before the next even step's prefetch, whose wait leaves them in flight.
+                rocdl.sched_barrier(0)
+                hook()
+            sa = [Vec(cur[2][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
+            rocdl.sched_barrier(0)
+            rocdl.s_setprio(1)
+            mfma_cluster(cur[0], cur[1], sa, kt_rt)
+            rocdl.s_setprio(0)
+            rocdl.sched_barrier(0)
+            if const_expr(hook_post is not None):
+                hook_post()
+                rocdl.sched_barrier(0)
+
+        set0 = new_b_set()
+        issue_set(set0, fx.Int32(0))
+        rocdl.sched_barrier(0)
+        if const_expr(deferred_dummy is not None):
+            # n_odd_vm no-op vmem ops behind set0, so the loop entry has the back edge's shape (set0 is not
+            # among the even wait's n_odd_vm youngest ops): LLVM no longer adds an even-step wait before the
+            # MFMA cluster that drains the previous odd step's deferred stores.
+            for i in range_constexpr(n_odd_vm):
+                deferred_dummy(i)
+            rocdl.sched_barrier(0)
+        n_pairs = (K_TILES_RT - fx.Int32(1)) // fx.Int32(2)
+        for p_iv, state in range(
+            fx.Int32(0),
+            n_pairs,
+            fx.Int32(1),
+            init=load_c_carry() + set_vals(set0),
+        ):
+            set_store(set0, state, store_c_carry(state))
+            kt_e = fx.Int32(p_iv) * fx.Int32(2)
+            set1 = new_b_set()
+            hooks = [None] * 4
+            even_pre = None
+            odd_pre = None
+            if const_expr(deferred_issue is not None):
+                p_i32 = fx.Int32(p_iv)
+
+                def make_hook(pt):
+                    if const_expr(pt_rows[pt] == 0):
+                        return None
+
+                    def hook():
+                        for j in range_constexpr(pt_row0[pt], pt_row0[pt] + pt_rows[pt]):
+                            deferred_issue(p_i32 * fx.Int32(deferred_rows_per_pair) + fx.Int32(j))
+
+                    return hook
+
+                hooks = [make_hook(pt) for pt in range_constexpr(4)]
+                if const_expr(deferred_read is not None):
+                    # Each step reads its stash rows first (hook_pre, ahead of the A LDS reads and, in the odd
+                    # step, the A copies); the stores keep their points, so the vmem order is unchanged.
+                    st_vals = {}
+
+                    def make_pre(pt_lo):
+                        if const_expr(pt_rows[pt_lo] + pt_rows[pt_lo + 1] == 0):
+                            return None
+
+                        def pre():
+                            for pt in range_constexpr(pt_lo, pt_lo + 2):
+                                for j in range_constexpr(pt_row0[pt], pt_row0[pt] + pt_rows[pt]):
+                                    row = p_i32 * fx.Int32(deferred_rows_per_pair) + fx.Int32(j)
+                                    st_vals[j] = (row, deferred_read(row))
+
+                        return pre
+
+                    def make_store_hook(pt):
+                        if const_expr(pt_rows[pt] == 0):
+                            return None
+
+                        def hook():
+                            for j in range_constexpr(pt_row0[pt], pt_row0[pt] + pt_rows[pt]):
+                                row, vals = st_vals[j]
+                                deferred_store(row, vals)
+
+                        return hook
+
+                    even_pre = make_pre(0)
+                    odd_pre = make_pre(2)
+                    hooks = [make_store_hook(pt) for pt in range_constexpr(4)]
+            k_step(kt_e, set0, set1, nB + n_odd_vm, False, hooks[0], hooks[1], even_pre)
+            set2 = new_b_set()
+            k_step(kt_e + fx.Int32(1), set1, set2, None, True, hooks[2], hooks[3], odd_pre)
+            results = yield load_c_carry() + set_vals(set2)
+        set_store(set0, results, store_c_carry(results))
+        kt_t = n_pairs * fx.Int32(2)
+        if const_expr(static_k_tiles is not None and static_k_tiles % 2 == 1):
+            # Odd K (compile-time parity): one last step. The last odd step's B set, real and dummy A copies
+            # are all older than its n_odd_vm deferred stores (the youngest vmem ops), so vmcnt(n_odd_vm)
+            # retires every LDS DMA before the epilogue reuses LDS and leaves the remote stores in flight.
+            k_step(kt_t, set0, None, n_odd_vm, False)
+        elif const_expr(static_k_tiles is not None):
+            set1 = new_b_set()
+            k_step(kt_t, set0, set1, nB, False)
+            k_step(kt_t + fx.Int32(1), set1, None, None, False)
+        elif (K_TILES_RT & fx.Int32(1)) == fx.Int32(1):
+            # Odd K: one last step; vmcnt(0) also retires the dummy A copy before the epilogue reuses LDS.
+            k_step(kt_t, set0, None, 0, False)
+        else:
+            set1 = new_b_set()
+            k_step(kt_t, set0, set1, nB, False)
+            k_step(kt_t + fx.Int32(1), set1, None, None, False)
     else:
         # 2-stage B pipeline: consume carried "current" B, prefetch next tile into the same fragments via scf.for state.
         cur_bqf = [

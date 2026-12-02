@@ -249,6 +249,76 @@ def compile_mega_moe_stage1(
         fz_mtpr, fz_npes, fz_epr, fz_k, fz_tile_m, fz_nbytes, inter_dim // out_pack, use_tile_resource
     )
 
+    # Paired GEMM1 K loop for fixed-slot tiles with LDS-DMA A copies; compact
+    # prefill is slower with it (at the VGPR cap the paired body spills in the
+    # K loop: +10% forward at t16896 even with the async A copies below).
+    PAIR_K = fixed_slot_dispatch and async_a_copy
+    # Compact prefill: issue the A copies as async LDS DMA so the compiler does not
+    # make each K step's A ds_reads wait (vmcnt) for the copy just issued into the
+    # other buffer; do_tile's prologue / closing waits already retire the copies.
+    # The A DMA must stay the first VMEM issue of each K step for those waits.
+    A_ASYNC_LDS = compact_dispatch and async_a_copy and pipe_weights
+    # Same gate: stage the A E8M0 scales in the per-lane packed LDS layout so each
+    # K step reads one dword per 32-row group instead of 4 ds_read_u8 + shifts.
+    ASCALE_PACKED = A_ASYNC_LDS
+    # GEMM1 quant epilogue columns per lane (SiluQuantEpilogue; FP4 output uses 2).
+    EPI_EVEC = 8
+    # An expert's tail m-tile whose rows from TAIL_SHORT_ROWS on are padding runs a TAIL_SHORT_ROWS-row GEMM1
+    # tile (build_fused_gemm1 tail_short_rows) instead of the full sort_block_m rows.
+    TAIL_SHORT_ROWS = (
+        ((64, 96) if sort_block_m == 128 else (32,) if sort_block_m == 64 else ())
+        if indexed_payload and a_dtype == "fp8" and out_dtype == "fp8" and use_tile_resource
+        and not NARROW_FINAL_A
+        else ()
+    )
+    # Same gate: the fused kernels' lean evec 8 store pass (no scratch reloads between the output stores) and
+    # per-tile opaque final-step A offsets (tile_zero), so neither is hoisted and spilled at the VGPR cap.
+    LEAN_EPI = bool(TAIL_SHORT_ROWS)
+    dispatch_path = "fixedslot" if fixed_slot_dispatch else "compact"
+    swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
+    # Activation is baked into the epilogue, so it (and its baked beta/linear_beta)
+    # must key the kernel or a situv2 launch would collide with the silu cache.
+    act_suffix = "" if act == "silu" else (
+        f"_{act}"
+        f"b{str(float(situ_beta)).replace('.', 'p')}"
+        f"lb{str(float(situ_linear_beta)).replace('.', 'p')}"
+    )
+    WORK_BATCH = 1
+    # Large uniform EP4 V4.1-Flash prefill: consume GEMM1 m-tiles in the order
+    # their dispatch payload completes (the ready-tile queue) instead of the
+    # static 4-shard m order.  Measured -1.2% (16K) / -1.6% (32K) forward; the
+    # ~3-tile-per-expert 4K bucket keeps the shard order (+0.3% with the queue).
+    READY_ORDER_MIN_M_TILES = (
+        512 if compact_dispatch and int(experts_per_rank) in (96, 97)
+        and model_dim == 5120 and inter_dim == 2304 else 0
+    )
+    # Same profile at large M with non-skewed routing: per-XCD work heads
+    # replace the ready-tile queue.  Each XCD claims windows of XCD_WINDOW_M
+    # m-tiles (cyclic across XCDs, w = q*8 + xcd) and walks a window n-outer /
+    # m-inner, so the 32 CUs of one XCD share each W13 n-panel in their L2.
+    # Idle XCDs steal from the following heads.  Measured -1.3% (16K) /
+    # -2% (32K) forward; window 4 ties, 16 loses; windows over ready-queue
+    # slots lose 3-4%; the 4K bucket keeps the shard order (+0.3-1% with XCD).
+    XCD_WINDOW = READY_ORDER_MIN_M_TILES > 0
+    XCD_WINDOW_M = 8
+    # Expert-aligned XCD walk (replaces the 8-m-tile windows when the planner's
+    # per-expert tile ends cover every m-tile): head h serves local experts
+    # h, h+8, ... in order; each expert is split into balanced m-groups of at
+    # most XE_GM tiles, walked n-outer / m-inner, so one XCD's L2 holds one
+    # expert's W13 panels instead of two per straddling window.
+    XE_WALK = XCD_WINDOW
+    # Measured vs the window walk (t4224/t16896/t32768 ms): GM 9 1.768-1.780 /
+    # 5.302-5.324 / 10.00-10.02 vs 1.803-1.809 / 5.356-5.359 / 10.01-10.05;
+    # GM 4 and 16 within noise; one group per expert (GM 32) no better.
+    # Enabled at every non-skewed size (MIN 0): t4224 -2% vs the shard order.
+    XE_GM = 9
+    XE_INTERLEAVE = True
+    XE_MIN_M_TILES = 0
+    XE_EPX = -(-int(fz_epr) // 8)
+    XE_TAB_STRIDE = 16
+    assert XE_EPX < XE_TAB_STRIDE
+    XE_TAB_BYTES = (3 * 8 * XE_TAB_STRIDE * 4) if XE_WALK else 16
+
     @fx.struct
     class SharedStorage:
         pool: fx.Array[fx.Int8, lds_pool_bytes, 16]
@@ -260,22 +330,8 @@ def compile_mega_moe_stage1(
         bc_ticket: fx.Array[fx.Int8, 16, 16]
         bc_work: fx.Array[fx.Int8, 16, 16]
         bc_sched: fx.Array[fx.Int8, 16, 16]
-
-    # Paired GEMM1 K loop for fixed-slot tiles with LDS-DMA A copies; compact
-    # prefill is slower with it (its 8-wave tiles already hide the latency).
-    PAIR_K = fixed_slot_dispatch and async_a_copy
-    # GEMM1 quant epilogue columns per lane (SiluQuantEpilogue; FP4 output uses 2).
-    EPI_EVEC = 8
-    dispatch_path = "fixedslot" if fixed_slot_dispatch else "compact"
-    swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
-    # Activation is baked into the epilogue, so it (and its baked beta/linear_beta)
-    # must key the kernel or a situv2 launch would collide with the silu cache.
-    act_suffix = "" if act == "silu" else (
-        f"_{act}"
-        f"b{str(float(situ_beta)).replace('.', 'p')}"
-        f"lb{str(float(situ_linear_beta)).replace('.', 'p')}"
-    )
-    WORK_BATCH = 1
+        # Expert-walk tables: [start | m | prefix units][head][slot] (Int32).
+        xe_tab: fx.Array[fx.Int8, XE_TAB_BYTES, 16]
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -296,7 +352,13 @@ def compile_mega_moe_stage1(
         f"_ev{EPI_EVEC}b"
         f"{'_fc' if compact_dispatch else ''}"
         f"{'_kp2' if PAIR_K else ''}"
+        f"{'_al1' if A_ASYNC_LDS else ''}"
+        f"{'_asp1' if ASCALE_PACKED else ''}"
         f"{'_ac32' if NARROW_FINAL_A else ''}"
+        f"{f'_ro{READY_ORDER_MIN_M_TILES}' if READY_ORDER_MIN_M_TILES else ''}"
+        f"{f'_xw{XCD_WINDOW_M}' if XCD_WINDOW else ''}"
+        f"{f'_xe{XE_GM}i{int(XE_INTERLEAVE)}m{XE_MIN_M_TILES}' if XE_WALK else ''}"
+        f"{'_el1tz1' if LEAN_EPI else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -545,7 +607,8 @@ def compile_mega_moe_stage1(
             n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
             swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
             async_a_copy=async_a_copy, use_tile_resource=use_tile_resource,
-            pair_k=PAIR_K, evec=EPI_EVEC,
+            pair_k=PAIR_K, evec=EPI_EVEC, a_async_lds=A_ASYNC_LDS,
+            ascale_packed=ASCALE_PACKED,
             indirect_input=compact_dispatch and not indexed_payload,
             indexed_input=indexed_payload,
             row_map_rsrc=srcmap_rsrc,
@@ -554,6 +617,8 @@ def compile_mega_moe_stage1(
             narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+            tail_short_rows=TAIL_SHORT_ROWS,
+            fused_v8=LEAN_EPI, epi_lean=int(LEAN_EPI), tile_zero=LEAN_EPI,
         )
 
         if tid == fx.Int32(0):
@@ -571,15 +636,70 @@ def compile_mega_moe_stage1(
                 comm_ops.fence_agent_acquire()
         fx.barrier()
 
+        if const_expr(compact_dispatch and XE_WALK):
+            # Per-head expert tables from the planner's cumulative per-expert
+            # tile ends (written before PLAN_READY): thread h < 8 builds head h.
+            xe_tab = fx.recast_iter(fx.Int32, lds.xe_tab.ptr)
+            ete_g = ptr_buf_tensor(_disp_ptr(DispatchSlot.EXPERT_TILE_END), fx.Int32)
+            if tid < fx.Int32(8):
+                xe_p = fx.Int32(0)
+                for j in range_constexpr(XE_EPX):
+                    e_j = tid + fx.Int32(8 * j)
+                    e_ok = e_j < fx.Int32(fz_epr)
+                    e_s = e_ok.select(e_j, fx.Int32(fz_epr - 1))
+                    e_p = (e_s > fx.Int32(0)).select(e_s - fx.Int32(1), fx.Int32(0))
+                    end_j = ete_g[e_s]
+                    beg_raw = ete_g[e_p]
+                    beg_j = (e_s > fx.Int32(0)).select(beg_raw, fx.Int32(0))
+                    m_raw = end_j - beg_j
+                    m_j = (e_ok & (m_raw > fx.Int32(0))).select(m_raw, fx.Int32(0))
+                    slot = tid * fx.Int32(XE_TAB_STRIDE) + fx.Int32(j)
+                    fx.ptr_store(
+                        Vec.from_elements([beg_j], fx.Int32),
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot)),
+                    )
+                    fx.ptr_store(
+                        Vec.from_elements([m_j], fx.Int32),
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot + fx.Int32(8 * XE_TAB_STRIDE))),
+                    )
+                    fx.ptr_store(
+                        Vec.from_elements([xe_p], fx.Int32),
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot + fx.Int32(16 * XE_TAB_STRIDE))),
+                    )
+                    xe_p = xe_p + m_j * fx.Int32(N_TILES)
+                tslot = tid * fx.Int32(XE_TAB_STRIDE) + fx.Int32(16 * XE_TAB_STRIDE + XE_EPX)
+                fx.ptr_store(
+                    Vec.from_elements([xe_p], fx.Int32),
+                    fx.add_offset(xe_tab, fx.make_int_tuple(tslot)),
+                )
+            fx.barrier()
+            ete_last = ete_g[fx.Int32(fz_epr - 1)]
+
         num_valid = nv_rsrc[fx.Int32(0)]
         num_m_tiles = ceildiv(num_valid, fx.Int32(sort_block_m))
         total_work = num_m_tiles * fx.Int32(N_TILES)
         use_ready_order = fx.Int32(0) == 1
+        use_xcd = fx.Int32(0) == 1
         if const_expr(compact_dispatch):
             max_expert_tiles = ptr_buf_tensor(a_max_expert_tiles, fx.Int32)[
                 fx.Int32(0)
             ]
             use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
+            if const_expr(XCD_WINDOW):
+                use_xcd = (max_expert_tiles * fx.Int32(4) < num_m_tiles) & (
+                    num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
+                )
+            if const_expr(XE_WALK):
+                xe_on = (ete_last == num_m_tiles) & (num_m_tiles > fx.Int32(0))
+                use_xcd = use_xcd | (
+                    (max_expert_tiles * fx.Int32(4) < num_m_tiles)
+                    & (num_m_tiles >= fx.Int32(XE_MIN_M_TILES))
+                    & xe_on
+                )
+            elif const_expr(READY_ORDER_MIN_M_TILES > 0):
+                use_ready_order = use_ready_order | (
+                    num_m_tiles >= fx.Int32(READY_ORDER_MIN_M_TILES)
+                )
 
         def _wait_tile_payload(flat):
             tile_index = flat // fx.Int32(N_TILES)
@@ -630,10 +750,114 @@ def compile_mega_moe_stage1(
                         comm_ops.fence_system_acquire()
                     _do_scheduled_tile(work)
 
+        if const_expr(XE_WALK):
+            def _xe_ld(slot):
+                return Vec(
+                    fx.make_view(
+                        fx.add_offset(xe_tab, fx.make_int_tuple(slot)),
+                        fx.make_layout(1, 1),
+                    ).load()
+                )[0]
+
+            def _xe_decode(xsh, xj, win_cand, win_ok):
+                # Unit xj of head xsh -> flat work (m_tile * N_TILES + n).
+                tb = xsh * fx.Int32(XE_TAB_STRIDE)
+                pb = tb + fx.Int32(16 * XE_TAB_STRIDE)
+                xjj = fx.Int32(0)
+                for j in range_constexpr(1, XE_EPX):
+                    pj = _xe_ld(pb + fx.Int32(j))
+                    xjj = xjj + (pj <= xj).select(fx.Int32(1), fx.Int32(0))
+                xs = _xe_ld(tb + xjj)
+                xm = _xe_ld(tb + fx.Int32(8 * XE_TAB_STRIDE) + xjj)
+                xp = _xe_ld(pb + xjj)
+                xtot = _xe_ld(pb + fx.Int32(XE_EPX))
+                xv = xj - xp
+                xg_n = (xm + fx.Int32(XE_GM - 1)) // fx.Int32(XE_GM)
+                xg_n = (xg_n > fx.Int32(0)).select(xg_n, fx.Int32(1))
+                xq = xm // xg_n
+                xq = (xq > fx.Int32(0)).select(xq, fx.Int32(1))
+                xrem = xm - xq * xg_n
+                xrem = (xrem > fx.Int32(0)).select(xrem, fx.Int32(0))
+                xb = xv // fx.Int32(N_TILES)
+                x_big = xrem * (xq + fx.Int32(1))
+                xg = (xb < x_big).select(
+                    xb // (xq + fx.Int32(1)), xrem + (xb - x_big) // xq
+                )
+                x_lo = (xg < xrem).select(xg, xrem)
+                xbg = xg * xq + x_lo
+                xsz = (xg < xrem).select(xq + fx.Int32(1), xq)
+                xwv = xv - xbg * fx.Int32(N_TILES)
+                xn = xwv // xsz
+                xim = xwv - xn * xsz
+                if const_expr(XE_INTERLEAVE):
+                    xmb = xs + xg + xim * xg_n
+                else:
+                    xmb = xs + xbg + xim
+                e_cand = xmb * fx.Int32(N_TILES) + xn
+                e_ok = (xj < xtot) & (xj >= fx.Int32(0))
+                return xe_on.select(e_cand, win_cand), xe_on.select(e_ok, win_ok)
+
         while consumer_active:
             if tid == fx.Int32(0):
                 first_work = fx.Int32(0)
-                if const_expr(compact_dispatch):
+                if const_expr(compact_dispatch and XCD_WINDOW):
+                    if use_xcd:
+                        # Head h serves windows w = q*8 + h; each window is
+                        # n-outer / m-inner.  Only the final window is short,
+                        # and its dead slots end that head, so a dead slot or
+                        # w >= nwin both mean "move on to the next head".
+                        xw = fx.Int32(XCD_WINDOW_M)
+                        xu = fx.Int32(XCD_WINDOW_M * N_TILES)
+                        nwin = ceildiv(num_m_tiles, xw)
+                        xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                        xflat = total_work
+                        for xi in range_constexpr(8):
+                            if xflat == total_work:
+                                xsh = (xcd + fx.Int32(xi)) & fx.Int32(7)
+                                xj = fx.Int32(
+                                    comm_ops.atomic_add_agent(
+                                        a_work_head + fx.Int64(xsh) * 64,
+                                        fx.Int32(1),
+                                    )
+                                )
+                                xq = xj // xu
+                                xr = xj - xq * xu
+                                xwin = xq * fx.Int32(8) + xsh
+                                xm0 = xwin * xw
+                                xrem = num_m_tiles - xm0
+                                xwe = (xrem < xw).select(xrem, xw)
+                                xwe = (xwe < fx.Int32(1)).select(fx.Int32(1), xwe)
+                                xn = xr // xwe
+                                xcand = (xm0 + xr - xn * xwe) * fx.Int32(
+                                    N_TILES
+                                ) + xn
+                                xok = (xwin < nwin) & (
+                                    xr < xwe * fx.Int32(N_TILES)
+                                )
+                                if const_expr(XE_WALK):
+                                    xcand, xok = _xe_decode(xsh, xj, xcand, xok)
+                                xflat = xok.select(xcand, total_work)
+                        first_work = xflat
+                    elif use_ready_order:
+                        first_work = fx.Int32(
+                            comm_ops.atomic_add_agent(
+                                a_work_head,
+                                fx.Int32(work_batch),
+                            )
+                        )
+                    else:
+                        local_work = fx.Int32(
+                            comm_ops.atomic_add_agent(
+                                a_work_head
+                                + fx.Int64(work_shard) * 64,
+                                fx.Int32(work_batch),
+                            )
+                        )
+                        first_work = (
+                            work_shard
+                            + local_work * fx.Int32(WORK_SHARDS)
+                        )
+                elif const_expr(compact_dispatch):
                     if use_ready_order:
                         first_work = fx.Int32(
                             comm_ops.atomic_add_agent(
