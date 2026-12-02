@@ -359,6 +359,9 @@ class FusedStage2Knobs:
     # Large-input fused kernel (with epi_lean): the P2P rows carry offset int8 (u8 = q + 128) with the same E8M0
     # scale per 32 values instead of E4M3: same bytes, about half the transport rounding error.
     route_i8: bool = False
+    # Large-input fused kernel (BM64, without a_dma_uniform / ascale_lds / fold_tail): the GEMM2 K-loop runs the
+    # two-B-stage, deep-A ping-pong pipeline (4 A slots) instead of the 1-stage B path.
+    pingpong: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1661,7 +1664,26 @@ def _tune_v41_flash_ep4_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
             stage1=replace(config.stage1, b_nt=0),
             fused_stage2=replace(config.fused_stage2, m_group=16),
         )
-    return config
+    return _large_m_stack_experiment(config)
+
+
+def _large_m_stack_experiment(config: MegaMoEConfig) -> MegaMoEConfig:
+    """AITER_LM_STACK (experiment): "noss" drops the GEMM2 knobs of the 1-stage B path (a_dma_uniform, ascale_lds,
+    fold_tail with nt_single); "pp" also runs the ping-pong GEMM2 pipeline."""
+    mode = os.environ.get("AITER_LM_STACK", "")
+    if mode not in ("noss", "pp"):
+        return config
+    return replace(
+        config,
+        fused_stage2=replace(
+            config.fused_stage2,
+            a_dma_uniform=False,
+            ascale_lds=False,
+            fold_tail=0,
+            nt_single=False,
+            pingpong=mode == "pp",
+        ),
+    )
 
 
 def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:

@@ -1751,7 +1751,7 @@ _BUFFER_OFFSET_ABI_BYTES = 1 << 31
 # fmt: off
 def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM, BN, BK, NW=4,
     a_dtype="fp8", recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none",
-    publish=False, meta_rows=None):
+    publish=False, meta_rows=None, deep_a=False):
 # fmt: on
     """Validate one Stage2 single-unit geometry and derive its LDS layout and transport sizes."""
     if NW not in (4, 8):
@@ -1767,7 +1767,7 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
     if (BN // NW) // 16 >= 2 and ((BN // NW) // 16) % 2 != 0:
         raise ValueError(f"per-wave subblock count must be even (BN={BN}, NW={NW})")
     is_f8 = a_dtype == "fp8"
-    aStages = kStages + 1
+    aStages = 4 if deep_a else kStages + 1
     KH_TILE_A = BK // (1 if is_f8 else 2)
     compute_lds_bytes = _stage2_lds_bytes(BM, BN, BK, a_dtype, aStages, g2_bf16_lds)
     meta_rows = BM if meta_rows is None else int(meta_rows)
@@ -1796,7 +1796,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
     publish=False, p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
-    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False):
+    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, g2_pp=False):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
@@ -1820,7 +1820,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     c = derive_stage2_emit_constants(model_dim=model_dim, topk=topk, npes=npes,
         max_tok=max_tok, experts=experts, BM=BM, BN=BN, BK=BK, NW=NW, a_dtype=a_dtype,
         recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes, g2_bf16_lds=g2_bf16_lds,
-        p2p_quant_type=p2p_quant_type, publish=publish, meta_rows=BM + FOLD)
+        p2p_quant_type=p2p_quant_type, publish=publish, meta_rows=BM + FOLD, deep_a=g2_pp)
     is_f8, aStages, KH_TILE_A = c["is_f8"], c["aStages"], c["KH_TILE_A"]
     if g2_as_lds:
         # The A-scale copy sits past the A slots, inside the epilogue's C region (dead during the K-loop).
@@ -1980,7 +1980,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
             i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
             a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_ascale_pf=g2_ascale_pf,
-            experts_per_rank=experts, NW=NW, early_b_load=True,
+            experts_per_rank=experts, NW=NW, early_b_load=True, g2_b2stage=g2_pp, g2_deep_a_pipeline=g2_pp,
             a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold)
         if const_expr(ahead is not None):
             ahead[2]()
@@ -2134,6 +2134,9 @@ def large_m_kernel_specs(
     if k2.ascale_lds:
         assert k2.a_dma_uniform and s2_bm == 64 and s2_bn // nw == 64
         s2_spec += (("g2_as_lds", True),)
+    if k2.pingpong:
+        assert not (k2.a_dma_uniform or k2.ascale_lds or k2.fold_tail) and g2_bhoist and g2_ascale_pf
+        s2_spec += (("g2_pp", True),)
 
     if k1.parallel_plan:
         s2_spec += (("plan_par", 1),)
