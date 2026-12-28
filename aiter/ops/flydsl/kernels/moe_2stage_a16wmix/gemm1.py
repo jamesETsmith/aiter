@@ -80,7 +80,8 @@ def _gemm1_body_a16w4(
     body does not read ``arg_eids``, ``arg_mind`` or ``arg_cumsum``.
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
-    N_OUT = 2 * INTER
+    _gate_only = act == "clamped_relu2"
+    N_OUT = INTER if _gate_only else 2 * INTER
     elem_bytes = 2  # bf16
     a_elem_bytes = 2
     KH_TILE_BYTES = TILE_K * a_elem_bytes  # A-LDS bytes per row per K-tile
@@ -237,9 +238,14 @@ def _gemm1_body_a16w4(
                 )
             )
         else:
-            _cg, _cu = b_loader.col_pair(by_n, n_tile_base, _ni16, shift=inter_i32)
-            cols_gate.append(_cg)
-            cols_up.append(_cu)
+            if const_expr(_gate_only):
+                cols_gate.append(b_loader.col(by_n, n_tile_base, _ni16))
+            else:
+                _cg, _cu = b_loader.col_pair(
+                    by_n, n_tile_base, _ni16, shift=inter_i32
+                )
+                cols_gate.append(_cg)
+                cols_up.append(_cu)
 
     # ---- accumulators ---------------------------------------------------------
     acc_layout = fx.make_layout(4, 1)
@@ -291,11 +297,13 @@ def _gemm1_body_a16w4(
         for ni in range_constexpr(num_acc_n):
             for ku in range_constexpr(k_unroll):
                 gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
-                ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
+                if const_expr(not _gate_only):
+                    ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
                 for mi in range_constexpr(m_repeat):
                     a8 = a_frags[mi][ku]
                     _mma(acc_gate[mi][ni], a8, gb)
-                    _mma(acc_up[mi][ni], a8, ub)
+                    if const_expr(not _gate_only):
+                        _mma(acc_up[mi][ni], a8, ub)
 
     # ---- main K loop (ISA-aligned software pipeline) --------------------------
     # k-group global K base = wave_k_id * klen (0 at k_wave=1). Loop runs K_TILES_TOTAL.
@@ -420,7 +428,8 @@ def _gemm1_body_a16w4(
                 acc.store(s)
 
         _reduce_round(acc_gate)
-        _reduce_round(acc_up)
+        if const_expr(not _gate_only):
+            _reduce_round(acc_up)
 
     # ---- epilogue: act(gate)*up -> bf16 intermediate [sorted_size, inter] -----
     # Stored by SORTED POSITION (row = bx_m + row_in_tile). Padding rows (token >=
@@ -441,13 +450,28 @@ def _gemm1_body_a16w4(
                 valid = valid & _is_primary
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(fx.Vector(fx.memref_load_vec(acc_gate[mi][ni]))[ii])
-                u = fx.Float32(fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii])
+                if const_expr(_gate_only):
+                    u = fx.Float32(0.0)
+                else:
+                    u = fx.Float32(
+                        fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii]
+                    )
                 if const_expr(activation_bf16):
                     g = g.to(fx.BFloat16).to(fx.Float32)
                     u = u.to(fx.BFloat16).to(fx.Float32)
                 # mixed_moe clamps SiLU before the shared unclamped helper.
                 # Do not clamp inside silu_mul_batch (that helper is shared).
-                if const_expr(act == "silu"):
+                if const_expr(act == "clamped_relu2"):
+                    # Match Mistral 5's separate BF16 GEMM1 and activation:
+                    # round the GEMM result, soft-clamp in FP32, round the
+                    # clamp to BF16, then apply ReLU².
+                    limit = -situ.neg_clamp_limit
+                    g = g.to(fx.BFloat16).to(fx.Float32)
+                    tanh_value = fx.Float32(fx.tanh(g / limit, fastmath="none"))
+                    clamped = (limit * tanh_value).to(fx.BFloat16).to(fx.Float32)
+                    relu = fx.max(clamped, fx.Float32(0.0))
+                    y = relu * relu
+                elif const_expr(act == "silu"):
                     g, u = clamp_gate_up(g, u, situ.neg_clamp_limit)
                     y = silu_mul_batch([g], [u])[0]
                 else:
@@ -579,14 +603,14 @@ def compile_gemm1_a16w4_port(
     assert 4 % k_wave == 0, f"4 must be divisible by k_wave, got {k_wave}"
     _K = D_HIDDEN
     _INTER = D_INTER
-    _N_OUT = 2 * _INTER
+    _N_OUT = _INTER if act == "clamped_relu2" else 2 * _INTER
     assert _K % TILE_K == 0, f"D_HIDDEN (K) must be a multiple of {TILE_K}, got {_K}"
     assert (
         _K % (k_wave * TILE_K) == 0
     ), f"D_HIDDEN (K) must be a multiple of k_wave*TILE_K, got {_K}, k_wave={k_wave}"
-    assert (
-        _N_OUT % 256 == 0
-    ), f"2*D_INTER (N_OUT) must be a multiple of 256, got {_N_OUT}"
+    assert _N_OUT % 256 == 0, (
+        f"physical GEMM1 N_OUT must be a multiple of 256, got {_N_OUT}"
+    )
     assert (
         _INTER % TILE_N == 0
     ), f"D_INTER must be a multiple of TILE_N={TILE_N}, got {_INTER}"
@@ -624,6 +648,7 @@ def compile_gemm1_a16w4_port(
         "silu_clamped",
         "swiglu",
         "situv2",
+        "clamped_relu2",
     ), f"unsupported a16w4 gemm1 activation: {act!r}"
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires act='silu_clamped'")

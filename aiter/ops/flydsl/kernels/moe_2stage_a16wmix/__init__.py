@@ -222,8 +222,8 @@ def flydsl_a16w4_gemm1(
         raise NotImplementedError(
             f"a16w4 gemm1 only supports gate_mode='separated', got {gate_mode!r}"
         )
-    if act == "silu_clamped" and not float(swiglu_limit) > 0.0:
-        raise ValueError("silu_clamped requires swiglu_limit > 0")
+    if act in ("silu_clamped", "clamped_relu2") and not float(swiglu_limit) > 0.0:
+        raise ValueError(f"{act} requires swiglu_limit > 0")
 
     BM = tile_m
     TILE_K = tile_k
@@ -239,9 +239,11 @@ def flydsl_a16w4_gemm1(
         raise NotImplementedError(
             f"a16w4 gemm1 requires D_HIDDEN (K) % {TILE_K} == 0, got H={D_HIDDEN}"
         )
-    if (2 * D_INTER) % 256 != 0:
+    physical_n = D_INTER if act == "clamped_relu2" else 2 * D_INTER
+    if physical_n % 256 != 0:
         raise NotImplementedError(
-            f"a16w4 gemm1 requires 2*D_INTER % 256 == 0, got D_INTER={D_INTER}"
+            "a16w4 gemm1 requires physical N % 256 == 0, "
+            f"got N={physical_n} for D_INTER={D_INTER} and act={act!r}"
         )
     if D_INTER % TILE_N != 0:
         raise NotImplementedError(
